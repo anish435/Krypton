@@ -159,3 +159,23 @@ def test_stale_worker(client, root, connect):
     assert not worker.finish(*ticket, [{"content": "old", "location": {}}])
     worker.run_once()
     assert [r["content"] for r in client.get("/units").json()] == ["new"]
+
+
+def test_identical_bytes_do_not_merge_separate_folder_files(client, root, connect):
+    first = root / "a.txt"
+    second = root / "b.txt"
+    first.write_text("same")
+    second.write_text("same")
+    source = connect()
+    old = {row["file_id"] for row in client.get(source + "/jobs").json()}
+    first.rename(root / "c.txt")
+    second.rename(root / "d.txt")
+    client.post(source + "/sync")
+    new = client.get(source + "/jobs").json()
+    assert {row["file_id"] for row in new} == old
+    assert {row["name"] for row in new} == {"c.txt", "d.txt"}
+
+
+def test_folder_requires_approval(client, monkeypatch):
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", "")
+    assert client.get("/folders/preview?folder=.").status_code == 403

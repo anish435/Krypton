@@ -4,7 +4,7 @@ from uuid import UUID
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -23,34 +23,34 @@ def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBea
         raise HTTPException(401, "Authorization required")
 
 
-app = FastAPI(title="Krypton ingestion", dependencies=[Depends(authorize)])
+app = FastAPI(title="Krypton ingestion")
+router = APIRouter(dependencies=[Depends(authorize)])
 
 
-@app.middleware("http")
-async def local_ui(request: Request, call_next):
-    if request.url.path == "/" and request.method == "GET":
-        return FileResponse(Path(__file__).with_name("dev.html"))
-    return await call_next(request)
+@app.get("/", include_in_schema=False)
+def development_ui():
+    return FileResponse(Path(__file__).with_name("dev.html"))
 
 
 class SourceInput(BaseModel):
     name: str
 
 
-@app.post("/sources", status_code=201)
+@router.post("/sources", status_code=201)
 def create(body: SourceInput):
     item = service.create_source(body.name)
     return {"id": item.id, "name": item.name}
 
 
-@app.get("/sources")
+@router.get("/sources")
 def sources():
     with db.Session() as session:
         rows = session.scalars(select(Source).where(Source.workspace == db.WORKSPACE, Source.connected))
-        return [{"id": item.id, "name": item.name, "folder": item.folder, "paused": item.paused, "exclusions": item.exclusions} for item in rows]
+        return [{"id": item.id, "name": item.name, "folder": item.folder,
+                 "paused": item.paused, "exclusions": item.exclusions} for item in rows]
 
 
-@app.put("/sources/{source_id}/files", status_code=202)
+@router.put("/sources/{source_id}/files", status_code=202)
 async def upload(source_id: UUID, request: Request, name: str = Query(max_length=255)):
     """Send one file as an application/octet-stream body."""
     data = await receive(request)
@@ -73,7 +73,7 @@ async def receive(request: Request) -> bytes:
     return bytes(data)
 
 
-@app.get("/sources/{source_id}/jobs")
+@router.get("/sources/{source_id}/jobs")
 def inventory(source_id: UUID):
     with db.Session() as session:
         service.source(session, source_id)
@@ -81,7 +81,7 @@ def inventory(source_id: UUID):
         return [service.job_status(row) for row in rows]
 
 
-@app.get("/jobs/{job_id}")
+@router.get("/jobs/{job_id}")
 def status(job_id: UUID):
     with db.Session() as session:
         row = session.execute(service.jobs().where(Job.id == job_id)).first()
@@ -90,13 +90,14 @@ def status(job_id: UUID):
         return service.job_status(row)
 
 
-@app.post("/jobs/{job_id}/retry")
+@router.post("/jobs/{job_id}/retry")
 def retry(job_id: UUID):
     return service.control(job_id, "retry")
 
 
-@app.get("/units")
-def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500)):
+@router.get("/units")
+def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500),
+          offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
     """Development adapter for published units. No ranking or semantic retrieval."""
     query = service.published()
     if source_id:
@@ -105,11 +106,11 @@ def units(source_id: UUID | None = None, exact: str | None = Query(None, min_len
         query = query.where(Unit.content.contains(exact, autoescape=True))
     with db.Session() as session:
         return [service.passage(row) for row in session.execute(
-            query.order_by(Version.id, Unit.ordinal).limit(100)
+            query.order_by(Version.id, Unit.ordinal).offset(offset).limit(limit)
         )]
 
 
-@app.get("/units/{unit_id}")
+@router.get("/units/{unit_id}")
 def resolve(unit_id: UUID, version_id: UUID):
     with db.Session() as session:
         row = session.execute(service.published().where(
@@ -123,22 +124,22 @@ def resolve(unit_id: UUID, version_id: UUID):
 
 
 
-@app.get("/settings")
+@router.get("/settings")
 def limits():
     return {"max_bytes": db.LIMIT}
 
 
-@app.patch("/sources/{source_id}")
+@router.patch("/sources/{source_id}")
 def rename(source_id: UUID, body: SourceInput):
     return service.rename(source_id, body.name)
 
 
-@app.post("/jobs/{job_id}/{action}")
+@router.post("/jobs/{job_id}/{action}")
 def manage(job_id: UUID, action: Literal["urgent", "cancel"]):
     return service.control(job_id, action)
 
 
-@app.put("/jobs/{job_id}/replacement", status_code=202)
+@router.put("/jobs/{job_id}/replacement", status_code=202)
 async def replace(job_id: UUID, request: Request):
     data = await receive(request)
     try:
@@ -156,7 +157,7 @@ def receipt_info(item: Receipt) -> dict:
             "error": item.error, "job_id": item.job_id}
 
 
-@app.post("/sources/{source_id}/batches", status_code=201)
+@router.post("/sources/{source_id}/batches", status_code=201)
 def create_batch(source_id: UUID, body: BatchInput):
     with db.Session.begin() as session:
         owner = service.source(session, source_id)
@@ -171,7 +172,7 @@ def create_batch(source_id: UUID, body: BatchInput):
         return {"id": batch.id, "files": [receipt_info(item) for item in items]}
 
 
-@app.get("/batches/{batch_id}")
+@router.get("/batches/{batch_id}")
 def receipt(batch_id: UUID):
     with db.Session() as session:
         batch = session.get(Batch, batch_id)
@@ -192,7 +193,7 @@ def pending(session, key: UUID, lock: bool = False):
     return row
 
 
-@app.post("/uploads/{upload_id}/cancel")
+@router.post("/uploads/{upload_id}/cancel")
 def cancel_upload(upload_id: UUID):
     with db.Session.begin() as session:
         item, _ = pending(session, upload_id, lock=True)
@@ -201,7 +202,7 @@ def cancel_upload(upload_id: UUID):
         return receipt_info(item)
 
 
-@app.put("/uploads/{upload_id}")
+@router.put("/uploads/{upload_id}")
 async def transfer(upload_id: UUID, request: Request):
     with db.Session() as session:
         item, _ = pending(session, upload_id)
@@ -241,28 +242,42 @@ class FolderSettings(BaseModel):
     exclusions: list[str] | None = None
 
 
-@app.get("/folders/preview")
+@router.get("/folders/preview")
 def preview(folder: str):
     return sync.preview(folder)
 
 
-@app.post("/folders", status_code=201)
+@router.post("/folders", status_code=201)
 def connect(body: FolderInput):
     sync.preview(body.folder)
     item = service.create_source(body.name, body.folder)
     return {"id": item.id, "scan": sync.scan(item.id)}
 
 
-@app.post("/sources/{source_id}/sync")
+@router.post("/sources/{source_id}/sync")
 def synchronize(source_id: UUID):
     return sync.scan(source_id)
 
 
-@app.patch("/sources/{source_id}/monitor")
+@router.patch("/sources/{source_id}/monitor")
 def monitor(source_id: UUID, body: FolderSettings):
     return sync.configure(source_id, body.paused, body.exclusions, False)
 
 
-@app.delete("/sources/{source_id}/monitor")
+@router.delete("/sources/{source_id}/monitor")
 def disconnect(source_id: UUID, confirm: bool = False):
     return sync.configure(source_id, None, None, confirm)
+
+
+@router.get("/units/{unit_id}/thumbnail")
+def thumbnail(unit_id: UUID, version_id: UUID):
+    with db.Session() as session:
+        row = session.execute(service.published().where(
+            Unit.id == unit_id, Version.id == version_id, Unit.artifact.is_not(None)
+        )).first()
+        if not row:
+            raise HTTPException(404, "Thumbnail unavailable")
+        return FileResponse(storage.path(row[-1].artifact), media_type="image/png")
+
+
+app.include_router(router)

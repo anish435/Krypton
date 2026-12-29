@@ -21,6 +21,7 @@ def database():
     options = f"-csearch_path={schema}"
     db.engine = create_engine(db.url, connect_args={"options": options})
     db.Session = sessionmaker(db.engine, expire_on_commit=False)
+    previous = os.environ.get("PGOPTIONS")
     os.environ["PGOPTIONS"] = options
     try:
         command.upgrade(Config("alembic.ini"), "head")
@@ -29,7 +30,10 @@ def database():
         db.engine.dispose()
         db.engine = original
         db.Session = sessionmaker(original, expire_on_commit=False)
-        os.environ.pop("PGOPTIONS", None)
+        if previous is None:
+            os.environ.pop("PGOPTIONS", None)
+        else:
+            os.environ["PGOPTIONS"] = previous
         with original.begin() as connection:
             connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
 

@@ -119,3 +119,15 @@ class Scan(Base):
     state: Mapped[str]
     error: Mapped[str | None]
     jobs: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class Segment(Base):
+    """A completed interval is also its durable checkpoint."""
+    __tablename__ = "segments"
+    __table_args__ = (UniqueConstraint("version_id", "ordinal"),)
+    version_id: Mapped[UUID] = mapped_column(ForeignKey("versions.id"))
+    ordinal: Mapped[int]
+    start: Mapped[float]
+    end: Mapped[float]
+    transcript: Mapped[str]
+    thumbnail: Mapped[UUID]

@@ -1,8 +1,18 @@
 """Extract locations in the original document, one physical page at a time."""
 import re
+from itertools import batched
+from io import BytesIO
+from pathlib import Path
+import os
+import shutil
+from zipfile import ZipFile
+from uuid import uuid4
 from collections.abc import Iterator
 
 import pymupdf
+import pytesseract
+from docx import Document
+from PIL import Image, ImageOps
 
 from . import db, storage
 from .storage import InvalidFile
@@ -10,9 +20,8 @@ from .storage import InvalidFile
 
 def passages(text: str, location: dict, base: int = 0) -> Iterator[dict]:
     for paragraph in re.finditer(r"[^\r\n]+", text):
-        words = list(re.finditer(r"\S+", paragraph.group()))
-        for index in range(0, len(words), db.WORDS):
-            group = words[index:index + db.WORDS]
+        words = re.finditer(r"\S+", paragraph.group())
+        for group in batched(words, db.WORDS):
             start = paragraph.start() + group[0].start()
             end = paragraph.start() + group[-1].end()
             yield {"content": text[start:end], "location": {
@@ -39,15 +48,74 @@ def pdf(data: bytes) -> Iterator[dict]:
     with pymupdf.open(stream=data, filetype="pdf") as doc:
         if doc.needs_pass:
             raise InvalidFile("Locked PDF requires an unlocked replacement")
-        if doc.is_repaired or doc.page_count > 1000:
+        if not doc.is_pdf or doc.is_repaired or doc.page_count > 1000:
             raise InvalidFile("Corrupt PDF or page limit exceeded")
         for number, page in enumerate(doc, 1):
-            yield from passages(page.get_text(), {"page": number})
+            text = page.get_text()
+            if not text.strip() and page.get_images():
+                text = recognize(page)
+            yield from passages(text, {"page": number})
+
+
+def recognize(page: pymupdf.Page) -> str:
+    if page.rect.width * page.rect.height > 4_000_000:
+        raise InvalidFile("Page too large for OCR")
+    if not shutil.which("tesseract") and os.name == "nt":
+        pytesseract.pytesseract.tesseract_cmd = str(
+            Path(os.environ["ProgramFiles"]) / "Tesseract-OCR" / "tesseract.exe"
+        )
+    pixmap = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), colorspace=pymupdf.csRGB)
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    return pytesseract.image_to_string(image, lang="eng", timeout=25)
+
+
+def docx(data: bytes) -> Iterator[dict]:
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            if len(archive.infolist()) > 2000 or sum(i.file_size for i in archive.infolist()) > 64 * 1024**2:
+                raise InvalidFile("DOCX expansion limit exceeded")
+        document = Document(BytesIO(data))
+    except InvalidFile:
+        raise
+    except Exception:
+        raise InvalidFile("Corrupt DOCX") from None
+    headings = {}
+    offset = 0
+    for paragraph in document.paragraphs:
+        text = paragraph.text
+        match = re.fullmatch(r"Heading (\d+)", paragraph.style.name)
+        if match:
+            level = int(match[1])
+            headings = {k: v for k, v in headings.items() if k < level}
+            headings[level] = text
+        yield from passages(text, {"heading_path": list(headings.values())}, offset)
+        offset += len(text) + 1
+
+
+def thumbnail(data: bytes, kind: str) -> bytes:
+    with Image.open(BytesIO(data)) as image:
+        expected = "PNG" if kind == "png" else "JPEG"
+        if image.format != expected or image.width * image.height > 32_000_000:
+            raise InvalidFile("Invalid or oversized image")
+        rotated = ImageOps.exif_transpose(image)
+        rotated.thumbnail((768, 768))
+        output = BytesIO()
+        rotated.convert("RGB").save(output, "PNG")
+        return output.getvalue()
+
+
+def image(data: bytes, kind: str) -> dict:
+    artifact = uuid4()
+    storage.save(artifact, thumbnail(data, kind))
+    return {"content": "", "location": {"image": True},
+            "representation": "thumbnail-png-v1", "artifact": artifact}
 
 
 def extract(version: db.Version) -> list[dict]:
     data = storage.read(version)
-    reader = {"txt": notes, "pdf": pdf}[version.kind]
+    if version.kind in ("png", "jpeg", "jpg"):
+        return [image(data, version.kind)]
+    reader = {"txt": notes, "pdf": pdf, "docx": docx}[version.kind]
     units = []
     for unit in reader(data):
         if len(units) >= 50000:

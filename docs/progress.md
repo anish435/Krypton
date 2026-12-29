@@ -19,3 +19,13 @@ Run pytest tests and use the development interface in the README. The team front
 US11–US13 and US39–US44 cover 18 criteria and 22 scenarios. Added migration 003, sync.py, connector routes and controls, settings and tests/test_sync.py. Seven synchronization tests passed in 8.95 seconds. The combined synchronization and Sprint 1 suite passed 15 tests in 20.48 seconds. Tested a partial scan failure, concurrent scans, a renamed file with a reused path and a stale worker.
 
 Configure an approved root as in the README, preview and connect a folder, then request a scan. US13 verifies the shared visibility contract and exact adapter. Semantic retrieval and the production viewer remain external. Next comes advanced extraction and checkpoint recovery.
+
+## Phase 4
+
+US14, US17 and US51–US54 cover 12 criteria and 13 scenarios. Added migration 004, document and media extractors, the thumbnail API, version-bound video checkpoints, worker checks and tests/test_media.py. Added boundary tests in tests/test_units.py and extended the core and synchronization tests.
+
+The first media run found a stale attempt decoding after replacement and transcription of silent intervals. The worker now checks the version before decoding and the transcriber skips silent samples. Six media tests passed in 16.85 seconds. The final run of python -m pytest -q tests test_environment.py passed 47 tests in 58.38 seconds, including nine environment checks. Alembic reported no schema drift and uv verified 73 compatible packages.
+
+The silent 120-second fixture yielded 12 visual units. The phrase at second 42 appeared in the 40–50 second segment. After interruption at checkpoint four, only the six remaining intervals were decoded. Replacing the video discarded its old checkpoints. The OCR fixture returned token bucket on page 3, and the DOCX hit had the heading path Lab B / Results.
+
+Run the README setup, demo and full suite. The next milestone is team integration. US08, US13, US14 and US53 need the other workstreams for end-to-end verification. The team must still review the change, run shared-build CI and attach evidence in OpenProject. AI assistance was used for implementation and tests. Verification used a local PostgreSQL instance, real HTTP requests, Chrome, the native extraction tools and local model inference.

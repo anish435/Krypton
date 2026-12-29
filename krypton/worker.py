@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, or_, select
 
-from . import db, extract, service, storage, sync
+from . import db, extract, service, storage, sync, video
 from .db import Attempt, File, Job, Unit, Version
 
 logger = logging.getLogger("krypton")
@@ -62,8 +62,17 @@ def finish(key: UUID, token: UUID, units: list[dict], error: str | None = None) 
 def process(key: UUID, token: UUID) -> None:
     try:
         with db.Session() as session:
-            version = session.get(Version, session.get(Job, key).version_id)
-        units = extract.extract(version)
+            row = session.execute(service.jobs().where(
+                Job.id == key, Job.attempt_id == token, Job.state == "processing",
+                Job.lease > func.now()
+            )).first()
+            if not row:
+                return
+            version = row[2]
+        if version.kind in ("mp4", "mov"):
+            units = video.extract(version, token)
+        else:
+            units = extract.extract(version)
         finish(key, token, units)
     except storage.InvalidFile as exc:
         finish(key, token, [], str(exc))
@@ -88,6 +97,7 @@ def run_once() -> bool:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logging.getLogger("faster_whisper").setLevel(logging.WARNING)
     parser = argparse.ArgumentParser()
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--process", nargs=2, type=UUID)

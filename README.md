@@ -105,3 +105,24 @@ The upload cap defaults to 10 MiB per file and passages default to 100 words. Se
 Set KRYPTON_FOLDER_ROOT to a dedicated absolute directory approved for indexing. Use the same setting for the API and worker. The connector is disabled without it. Enter a relative folder or . in the development page, preview, then connect using the source name above. The worker scans active folders every 60 seconds by default. Change KRYPTON_SCAN_SECONDS to adjust the interval. Manual sync runs immediately and reports a concurrent scan as scanning.
 
 Use GET /folders/preview?folder=notes before POST /folders with a name and relative folder. PATCH /sources/{id}/monitor sets paused or exclusions. POST /sources/{id}/sync starts a scan. DELETE /sources/{id}/monitor?confirm=true disconnects a source. File snapshots stay in local storage. The connector detects a rename only with a unique filesystem identity and matching digest. Ambiguous moves are treated as new files. Failed scans keep the last complete inventory.
+
+## Document and media processing
+
+Submit TXT, PDF, DOCX, JPEG, PNG, MP4 or MOV with the same raw-byte upload API. The worker uses English Tesseract on image-only PDF pages and preserves text-layer pages without OCR duplication. DOCX offsets count Unicode characters in the paragraph stream joined by one newline. Heading paths use Word Heading 1–9 styles. PDF offsets are page-local.
+
+Use GET /units?source_id={id}&limit=100&offset=0 to consume published units. Advance the offset until an empty page. Recheck GET /units/{unit_id}?version_id={version_id} before displaying a cached result. Images and video segments provide a PNG at GET /units/{unit_id}/thumbnail?version_id={version_id}. A missing or obsolete version returns 404.
+
+Speech processing requires the local Systran faster-whisper-tiny.en model. The worker loads it from models/tiny.en or KRYPTON_MODEL and runs CPU inference offline. For a fresh install, acquire the model once with the following command before starting the worker.
+
+```powershell
+.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-tiny.en', revision='0d3d19a32d3338f10357c0889762bd8d64bbdeba', local_dir='models/tiny.en', allow_patterns=['config.json','tokenizer.json','vocabulary.txt','model.bin'])"
+.venv\Scripts\python.exe -m pytest -q tests test_environment.py
+```
+
+Videos use ten-second intervals with a representative frame at each midpoint. A silent interval has an empty transcript and a visual representation. The worker checkpoints each completed interval and publishes all units together. A worker restart can reclaim an abandoned job after the 315-second lease expires. The extraction subprocess has a 300-second deadline. A timeout leaves completed checkpoints available for retry.
+
+## Limits and integration status
+
+The local interface uses a single workspace and bearer token. It is intended for a trusted loopback environment. The team must integrate account authorization, the production frontend, ranking, semantic and visual retrieval, and shared worker orchestration. The exact-match adapter is case-sensitive. Thumbnail frames are inputs for the visual engine. They do not provide semantic search or scene-cut detection.
+
+The default 10 MiB upload cap also applies to monitored files. Large videos may need a higher configured cap or multiple attempts. Speech is English-only and words across interval boundaries can be missed. DOCX extraction covers body paragraphs, not tables or headers. The connector assumes a trusted local root and excludes links. The system retains old snapshots and derived files on disk. Storage reclamation and production access control remain pending.

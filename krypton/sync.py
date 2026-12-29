@@ -8,10 +8,10 @@ from pathlib import Path, PureWindowsPath
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import func, select
+from sqlalchemy import delete, func, select
 
 from . import db, service, storage
-from .db import File, Scan, Source, Version
+from .db import File, Scan, Segment, Source, Version
 
 
 def relative(value: str) -> Path:
@@ -123,6 +123,7 @@ def reconcile(session, owner: Source, entries: list[Entry]) -> list[str]:
             item.identity = entry.identity
             if version.digest == entry.digest and version.kind == entry.kind:
                 continue
+            session.execute(delete(Segment).where(Segment.version_id == version.id))
         else:
             item = File(id=uuid4(), source_id=owner.id, identity=entry.identity)
         data, identity = read(entry.path)
@@ -134,6 +135,7 @@ def reconcile(session, owner: Source, entries: list[Entry]) -> list[str]:
     for item, _ in rows:
         if item.id not in used:
             item.removed = True
+            session.execute(delete(Segment).where(Segment.version_id == item.current))
     return jobs
 
 

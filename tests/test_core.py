@@ -95,3 +95,28 @@ def test_access_and_integrity(client, source, upload, monkeypatch):
     assert client.get("/units").json() == []
     assert client.get("/jobs/" + item["job_id"]).status_code == 404
     assert client.get(f"/sources/{source}/jobs").status_code == 404
+
+
+def test_concurrent_duplicate_and_pagination(client, upload):
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(lambda name: upload(name, b"one\ntwo"), ["a.txt", "b.txt"]))
+    assert {row["status"] for row in results} == {"accepted", "duplicate"}
+    assert len({row["job_id"] for row in results}) == 1
+    worker.run_once()
+    assert client.get("/units?limit=1").json()[0]["content"] == "one"
+    assert client.get("/units?limit=1&offset=1").json()[0]["content"] == "two"
+
+
+def test_abandoned_process(client, upload):
+    import subprocess
+    import sys
+    item = upload("interrupted.txt", b"durable")
+    child = subprocess.run([sys.executable, "-c",
+                            "from krypton.worker import claim; assert claim(); raise SystemExit(9)"])
+    assert child.returncode == 9
+    assert client.get("/jobs/" + item["job_id"]).json()["state"] == "processing"
+    with db.Session.begin() as session:
+        job = session.get(db.Job, UUID(item["job_id"]))
+        job.lease = session.scalar(select(func.now()))
+    assert worker.run_once()
+    assert client.get("/units").json()[0]["content"] == "durable"

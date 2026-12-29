@@ -129,7 +129,7 @@ def replace_failed(key: UUID, data: bytes) -> dict:
         row = session.execute(jobs().where(Job.id == key).with_for_update(of=Job)).first()
         if not row:
             raise HTTPException(404, "Job unavailable")
-        job, item, version, owner = row
+        job, item, _, owner = row
         if job.state != "failed" or owner.folder:
             raise HTTPException(409, "Only failed manual uploads can be replaced")
         kind = storage.validate(item.name, data)
