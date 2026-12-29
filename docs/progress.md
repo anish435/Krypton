@@ -13,3 +13,9 @@ Run the README demo and pytest tests/test_core.py. The next phase adds batches, 
 US33–US38 and US45–US50 cover 24 criteria and 24 scenarios. Added batch migration 002, receipts, upload cancellation, source renaming, replacement and queue controls, a development page and tests/test_sprint.py. The first run exposed a foreign key ordering problem when replacing locked PDFs. Inserting the version before moving the current pointer fixed it. The final core and Sprint 1 run passed 13 tests in 18.03 seconds, including a real Chrome preview and a paused HTTP transfer.
 
 Run pytest tests and use the development interface in the README. The team frontend remains pending. Next comes monitored synchronization.
+
+## Phase 3
+
+US11–US13 and US39–US44 cover 18 criteria and 22 scenarios. Added migration 003, sync.py, connector routes and controls, settings and tests/test_sync.py. Seven synchronization tests passed in 8.95 seconds. The combined synchronization and Sprint 1 suite passed 15 tests in 20.48 seconds. Tested a partial scan failure, concurrent scans, a renamed file with a reused path and a stale worker.
+
+Configure an approved root as in the README, preview and connect a folder, then request a scan. US13 verifies the shared visibility contract and exact adapter. Semantic retrieval and the production viewer remain external. Next comes advanced extraction and checkpoint recovery.

@@ -1,0 +1,161 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
+import pytest
+
+from krypton import sync, worker
+
+
+@pytest.fixture
+def root(tmp_path, monkeypatch):
+    root = tmp_path / "approved"
+    root.mkdir()
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", str(root))
+    return root
+
+
+@pytest.fixture
+def connect(client, root):
+    def create():
+        result = client.post("/folders", json={"folder": ".", "name": "Course A"})
+        assert result.status_code == 201
+        return "/sources/" + result.json()["id"]
+    return create
+
+
+def test_US39_preview(client, root):
+    for i in range(6):
+        (root / f"{i}.txt").write_text("notes")
+    for i in range(2):
+        (root / f"{i}.exe").write_bytes(b"exe")
+    result = client.get("/folders/preview?folder=.").json()
+    assert len(result["candidates"]) == 6
+    assert len(result["skipped"]) == 2
+    assert client.get("/sources").json() == []
+    assert client.get("/folders/preview?folder=..").status_code == 422
+    assert client.get("/folders/preview?folder=C:/").status_code == 422
+
+
+def test_US11_US12_US13_sync(client, root, connect, pdf):
+    source = connect()
+    path = root / "final2.pdf"
+    path.write_bytes(pdf([""] * 6 + ["sliding window"]))
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    assert client.post(source + "/sync").json()["jobs"] == []
+    worker.run_once()
+    old = client.get("/units").json()[0]
+    assert old["location"]["page"] == 7
+    (root / "notes.txt").write_text("unaffected")
+    sync.scheduled()
+    worker.run_once()
+    path.write_bytes(pdf([""] * 6 + ["rotating token"]))
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    assert [r["content"] for r in client.get("/units").json()] == ["unaffected"]
+    worker.run_once()
+    assert client.get("/units?exact=rotating%20token").json()[0]["location"]["page"] == 7
+    assert not client.get("/units?exact=sliding%20window").json()
+    path.write_bytes(b"%PDF-1.7\nbad")
+    client.post(source + "/sync")
+    worker.run_once()
+    assert [r["content"] for r in client.get("/units").json()] == ["unaffected"]
+    assert "failed" in [r["state"] for r in client.get(source + "/jobs").json()]
+    path.write_bytes(pdf(["unaffected"]))
+    client.post(source + "/sync")
+    worker.run_once()
+    hits = client.get("/units?exact=unaffected").json()
+    assert len(hits) == 2
+    ref = next(r for r in hits if r["type"] == "pdf")
+    path.unlink()
+    client.post(source + "/sync")
+    assert len(client.get("/units?exact=unaffected").json()) == 1
+    assert client.get(f"/units/{ref['unit_id']}?version_id={ref['version_id']}").status_code == 404
+
+
+def test_US11_US13_failed_scan(client, root, connect, monkeypatch):
+    for i in range(12):
+        (root / f"{i}.txt").write_text(str(i))
+    source = connect()
+    (root / "0.txt").unlink()
+    read = sync.read
+    count = 0
+    def broken(path):
+        nonlocal count
+        count += 1
+        if count == 6:
+            raise OSError("interrupted")
+        return read(path)
+    monkeypatch.setattr(sync, "read", broken)
+    assert client.post(source + "/sync").json()["state"] == "failed"
+    assert len(client.get(source + "/jobs").json()) == 12
+    root.rename(root.with_name("offline"))
+    assert client.post(source + "/sync").json()["error"]
+    assert len(client.get(source + "/jobs").json()) == 12
+
+
+def test_US40_US41_exclusions(client, root, connect):
+    source = connect()
+    for directory in ["Public", "Drafts"]:
+        (root / directory).mkdir()
+        (root / directory / "file.txt").write_text(directory)
+    client.patch(source + "/monitor", json={"exclusions": ["Drafts"]})
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    assert client.get(source + "/jobs").json()[0]["name"] == "Public/file.txt"
+    client.patch(source + "/monitor", json={"paused": True, "exclusions": []})
+    sync.scheduled()
+    assert client.post(source + "/sync").json()["state"] == "paused"
+    assert len(client.get(source + "/jobs").json()) == 1
+    client.patch(source + "/monitor", json={"paused": False})
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    assert client.post(source + "/sync").json()["jobs"] == []
+
+
+def test_US42_concurrent(client, root, connect, monkeypatch):
+    source = connect()
+    (root / "new.txt").write_text("new")
+    started, release = Event(), Event()
+    original = sync.list_entries
+    def wait(*args):
+        started.set()
+        assert release.wait(5)
+        return original(*args)
+    monkeypatch.setattr(sync, "list_entries", wait)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(client.post, source + "/sync")
+        assert started.wait(5)
+        assert client.post(source + "/sync").json() == {"state": "scanning"}
+        release.set()
+        assert len(future.result().json()["jobs"]) == 1
+
+
+def test_US43_US44_rename(client, root, connect):
+    original = root / "old.txt"
+    original.write_text("first")
+    source = connect()
+    worker.run_once()
+    hit = client.get("/units").json()[0]
+    original.rename(root / "new.txt")
+    original.write_text("second")
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    worker.run_once()
+    rows = client.get("/units").json()
+    assert len(rows) == 2
+    assert next(r for r in rows if r["filename"] == "old.txt")["file_id"] != hit["file_id"]
+    ref = f"/units/{hit['unit_id']}?version_id={hit['version_id']}"
+    assert client.get(ref).json()["filename"] == "new.txt"
+    assert client.delete(source + "/monitor").json()["connected"]
+    assert len(client.get("/units").json()) == 2
+    assert not client.delete(source + "/monitor?confirm=true").json()["connected"]
+    assert not client.get("/units").json()
+    assert original.exists() and (root / "new.txt").exists()
+
+
+def test_stale_worker(client, root, connect):
+    path = root / "notes.txt"
+    path.write_text("old")
+    source = connect()
+    ticket = worker.claim()
+    path.write_text("new")
+    client.post(source + "/sync")
+    assert not worker.finish(*ticket, [{"content": "old", "location": {}}])
+    worker.run_once()
+    assert [r["content"] for r in client.get("/units").json()] == ["new"]

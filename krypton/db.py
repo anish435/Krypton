@@ -111,3 +111,11 @@ class Receipt(Base):
     state: Mapped[str] = mapped_column(default="pending")
     error: Mapped[str | None]
     job_id: Mapped[UUID | None] = mapped_column(ForeignKey("jobs.id"))
+
+
+class Scan(Base):
+    __tablename__ = "scans"
+    source_id: Mapped[UUID] = mapped_column(ForeignKey("sources.id"), index=True)
+    state: Mapped[str]
+    error: Mapped[str | None]
+    jobs: Mapped[list] = mapped_column(JSON, default=list)

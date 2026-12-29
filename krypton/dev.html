@@ -27,6 +27,20 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <button id="create">Create</button><button id="rename">Rename</button>
 </section>
 <section>
+<h2>Monitored folders</h2>
+<input id="folder" placeholder="Relative folder" aria-label="Relative folder">
+<button id="inspect">Preview folder</button>
+<button id="connect" disabled>Connect folder</button>
+<ul id="candidates"></ul>
+<div id="controls" hidden>
+<input id="exclude" placeholder="Excluded folders, comma separated" aria-label="Excluded folders">
+<button id="apply">Save exclusions</button>
+<button id="pause">Pause</button>
+<button id="sync">Sync now</button>
+<button id="disconnect">Disconnect</button>
+</div>
+</section>
+<section>
 <h2>Upload files</h2>
 <input type="file" multiple id="files" aria-label="Select files">
 <span id="limit"></span>
@@ -49,7 +63,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <script>
 const el = id => document.getElementById(id);
 const transfers = new Map();
-let selected = [], maxBytes, token;
+let selected = [], maxBytes, token, destinations = [];
 async function api(path, method = "GET", body, signal) {
   const headers = {Authorization: "Bearer " + token};
   if (body && !(body instanceof File)) {
@@ -81,7 +95,7 @@ function action(item, text, task) {
   item.append(button);
 }
 async function sources(current) {
-  const list = await api("/sources");
+  const list = destinations = await api("/sources");
   el("sources").replaceChildren(...list.map(src => new Option(src.name, src.id)));
   if (current) el("sources").value = current;
   await refresh();
@@ -150,6 +164,10 @@ el("submit").onclick = handle(async () => {
 });
 async function refresh() {
   const source = el("sources").value;
+  const current = destinations.find(src => src.id === source);
+  el("controls").hidden = !current?.folder;
+  el("pause").textContent = current?.paused ? "Resume" : "Pause";
+  el("exclude").value = current?.exclusions?.join(", ") || "";
   const jobs = source ? await api("/sources/" + source + "/jobs") : [];
   if (source !== el("sources").value) return;
   el("jobs").replaceChildren();
@@ -163,5 +181,45 @@ async function refresh() {
   }
 }
 el("sources").onchange = el("refresh").onclick = handle(refresh);
+el("folder").oninput = () => {
+  el("connect").disabled = true;
+  el("candidates").replaceChildren();
+};
+el("inspect").onclick = handle(async () => {
+  const folder = el("folder").value;
+  const result = await api("/folders/preview?folder=" + encodeURIComponent(folder));
+  if (folder !== el("folder").value) return;
+  el("candidates").replaceChildren();
+  for (const name of result.candidates) row("candidates", name);
+  for (const skip of result.skipped) row("candidates", skip.name + " · " + skip.reason);
+  el("connect").disabled = false;
+});
+el("connect").onclick = handle(async () => {
+  const result = await api("/folders", "POST", {folder: el("folder").value, name: el("label").value});
+  el("connect").disabled = true;
+  await sources(result.id);
+  el("message").textContent = result.scan.error || result.scan.state;
+});
+const monitor = () => "/sources/" + el("sources").value + "/monitor";
+el("apply").onclick = handle(async () => {
+  const exclusions = el("exclude").value.split(",").map(s => s.trim()).filter(Boolean);
+  await api(monitor(), "PATCH", {exclusions});
+  await sources(el("sources").value);
+});
+el("pause").onclick = handle(async () => {
+  await api(monitor(), "PATCH", {paused: el("pause").textContent === "Pause"});
+  await sources(el("sources").value);
+});
+el("sync").onclick = handle(async () => {
+  const result = await api("/sources/" + el("sources").value + "/sync", "POST");
+  el("message").textContent = result.error || result.state;
+  await refresh();
+});
+el("disconnect").onclick = handle(async () => {
+  if (confirm("Disconnect this folder and hide its results?")) {
+    await api(monitor() + "?confirm=true", "DELETE");
+    await sources();
+  }
+});
 </script>
 </html>

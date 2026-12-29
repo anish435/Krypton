@@ -11,7 +11,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from . import db, service, storage
+from . import db, service, storage, sync
 from .db import Batch, Job, Receipt, Source, Unit, Version
 
 
@@ -47,7 +47,7 @@ def create(body: SourceInput):
 def sources():
     with db.Session() as session:
         rows = session.scalars(select(Source).where(Source.workspace == db.WORKSPACE, Source.connected))
-        return [{"id": item.id, "name": item.name} for item in rows]
+        return [{"id": item.id, "name": item.name, "folder": item.folder, "paused": item.paused, "exclusions": item.exclusions} for item in rows]
 
 
 @app.put("/sources/{source_id}/files", status_code=202)
@@ -230,3 +230,39 @@ async def transfer(upload_id: UUID, request: Request):
             item.state = "rejected"
             item.error = error
         return receipt_info(item)
+
+
+class FolderInput(SourceInput):
+    folder: str
+
+
+class FolderSettings(BaseModel):
+    paused: bool | None = None
+    exclusions: list[str] | None = None
+
+
+@app.get("/folders/preview")
+def preview(folder: str):
+    return sync.preview(folder)
+
+
+@app.post("/folders", status_code=201)
+def connect(body: FolderInput):
+    sync.preview(body.folder)
+    item = service.create_source(body.name, body.folder)
+    return {"id": item.id, "scan": sync.scan(item.id)}
+
+
+@app.post("/sources/{source_id}/sync")
+def synchronize(source_id: UUID):
+    return sync.scan(source_id)
+
+
+@app.patch("/sources/{source_id}/monitor")
+def monitor(source_id: UUID, body: FolderSettings):
+    return sync.configure(source_id, body.paused, body.exclusions, False)
+
+
+@app.delete("/sources/{source_id}/monitor")
+def disconnect(source_id: UUID, confirm: bool = False):
+    return sync.configure(source_id, None, None, confirm)

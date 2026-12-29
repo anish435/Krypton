@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import and_, func, or_, select
 
-from . import db, extract, service, storage
+from . import db, extract, service, storage, sync
 from .db import Attempt, File, Job, Unit, Version
 
 logger = logging.getLogger("krypton")
@@ -97,7 +97,12 @@ def main() -> None:
     elif args.once:
         run_once()
     else:
+        next_scan = 0.0
+        interval = max(5, int(db.setting("KRYPTON_SCAN_SECONDS", "60")))
         while True:
+            if time.monotonic() >= next_scan:
+                sync.scheduled()
+                next_scan = time.monotonic() + interval
             if not run_once():
                 time.sleep(1)
 
