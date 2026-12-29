@@ -97,3 +97,17 @@ class Unit(Base):
     location: Mapped[dict] = mapped_column(JSON)
     representation: Mapped[str] = mapped_column(default="text-v1")
     artifact: Mapped[UUID | None]
+
+
+class Batch(Base):
+    __tablename__ = "batches"
+    source_id: Mapped[UUID] = mapped_column(ForeignKey("sources.id"), index=True)
+
+
+class Receipt(Base):
+    __tablename__ = "receipts"
+    batch_id: Mapped[UUID] = mapped_column(ForeignKey("batches.id"), index=True)
+    name: Mapped[str]
+    state: Mapped[str] = mapped_column(default="pending")
+    error: Mapped[str | None]
+    job_id: Mapped[UUID | None] = mapped_column(ForeignKey("jobs.id"))

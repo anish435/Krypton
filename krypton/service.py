@@ -37,14 +37,14 @@ def create_source(name: str, folder: str | None = None) -> Source:
 def snapshot(session: Session, item: File, name: str, data: bytes, kind: str) -> Job:
     version = Version(id=uuid4(), file_id=item.id, name=name, size=len(data),
                       digest=sha256(data).hexdigest(), kind=kind)
-    storage.save(version.id, data)
-    item.current = version.id
-    item.name = name
     session.add(version)
     session.flush()
+    item.current = version.id
+    item.name = name
     job = Job(version_id=version.id)
     session.add(job)
     session.flush()
+    storage.save(version.id, data)
     return job
 
 
@@ -93,6 +93,10 @@ def control(key: UUID, action: str) -> dict:
         if action == "retry" and job.state == "failed":
             job.state = "queued"
             job.error = None
+        elif action == "cancel" and job.state == "queued":
+            job.state = "cancelled"
+        elif action == "urgent" and job.state == "queued":
+            job.urgent = True
         return job_status(row)
 
 
@@ -108,3 +112,26 @@ def passage(row) -> dict:
             "filename": item.name, "original_filename": version.name, "type": version.kind,
             "content": unit.content, "location": unit.location, "state": "ready",
             "representation": unit.representation, "artifact": unit.artifact}
+
+
+def rename(key: UUID, name: str) -> dict:
+    try:
+        with db.Session.begin() as session:
+            item = source(session, key, lock=True)
+            item.name = label(name)
+        return {"id": item.id, "name": item.name}
+    except IntegrityError:
+        raise HTTPException(409, "Source name already exists") from None
+
+
+def replace_failed(key: UUID, data: bytes) -> dict:
+    with db.Session.begin() as session:
+        row = session.execute(jobs().where(Job.id == key).with_for_update(of=Job)).first()
+        if not row:
+            raise HTTPException(404, "Job unavailable")
+        job, item, version, owner = row
+        if job.state != "failed" or owner.folder:
+            raise HTTPException(409, "Only failed manual uploads can be replaced")
+        kind = storage.validate(item.name, data)
+        replacement = snapshot(session, item, item.name, data, kind)
+        return job_status((replacement, item, session.get(Version, item.current), owner))

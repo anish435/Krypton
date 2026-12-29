@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Krypton · Ingestion</title>
+<style>
+body {margin: 3rem auto; padding: 0 1rem; max-width: 56rem; font: 16px/1.6 system-ui; color: #193447; background: #f6faf9}
+h1,h2 {letter-spacing: -.04em; margin: .6em 0}
+h2 {font-size: 1.25rem}
+section {border-top: 1px solid #bccdca; margin-top: 1.5rem; padding-top: .5rem}
+input,select,button {font: inherit; padding: .42em .7em; border: 1px solid #8aa8a5; border-radius: .4rem; background: white; margin: .15rem}
+button {cursor: pointer; color: #005b56}
+button:disabled {opacity: .5; cursor: default}
+.primary {background: #00655f; color: white}
+li {overflow-wrap: anywhere; margin: .4em 0}
+output {display: block; color: #9c3217; overflow-wrap: anywhere}
+</style>
+<h1>Krypton</h1>
+<form id="login"><label>Local token <input id="token" type="password" required></label>
+<button class="primary">Connect</button></form>
+<output id="message" role="status"></output>
+<main hidden>
+<section>
+<h2>Sources</h2>
+<select id="sources" aria-label="Upload destination"></select>
+<input id="label" aria-label="Source name" placeholder="Source name">
+<button id="create">Create</button><button id="rename">Rename</button>
+</section>
+<section>
+<h2>Upload files</h2>
+<input type="file" multiple id="files" aria-label="Select files">
+<span id="limit"></span>
+<ul id="preview"></ul>
+<span id="total"></span>
+<button id="submit" class="primary" disabled>Upload selection</button>
+</section>
+<section>
+<h2>Batch receipt</h2>
+<input id="batch" aria-label="Batch ID" placeholder="Batch ID">
+<button id="reopen">Open receipt</button>
+<ul id="receipt"></ul>
+</section>
+<section>
+<h2>Indexing jobs</h2>
+<button id="refresh">Refresh</button>
+<ul id="jobs"></ul>
+</section>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const transfers = new Map();
+let selected = [], maxBytes, token;
+async function api(path, method = "GET", body, signal) {
+  const headers = {Authorization: "Bearer " + token};
+  if (body && !(body instanceof File)) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(body);
+  }
+  const result = await fetch(path, {method, headers, body, signal});
+  const data = await result.json();
+  if (!result.ok) throw Error(data.detail || "Request failed");
+  return data;
+}
+function handle(task) {
+  return async event => {
+    event.preventDefault();
+    el("message").textContent = "";
+    try { await task(); } catch (error) { el("message").textContent = error.message; }
+  };
+}
+function row(list, text) {
+  const item = document.createElement("li");
+  item.textContent = text;
+  el(list).append(item);
+  return item;
+}
+function action(item, text, task) {
+  const button = document.createElement("button");
+  button.textContent = text;
+  button.onclick = handle(task);
+  item.append(button);
+}
+async function sources(current) {
+  const list = await api("/sources");
+  el("sources").replaceChildren(...list.map(src => new Option(src.name, src.id)));
+  if (current) el("sources").value = current;
+  await refresh();
+}
+el("login").onsubmit = handle(async () => {
+  token = el("token").value;
+  maxBytes = (await api("/settings")).max_bytes;
+  el("limit").textContent = "Limit " + maxBytes + " bytes per file";
+  await sources();
+  document.querySelector("main").hidden = false;
+  el("login").hidden = true;
+});
+for (const op of ["create", "rename"]) {
+  el(op).onclick = handle(async () => {
+    const edit = op === "rename";
+    const src = await api(edit ? "/sources/" + el("sources").value : "/sources",
+                          edit ? "PATCH" : "POST", {name: el("label").value});
+    await sources(src.id);
+    el("label").value = "";
+  });
+}
+function preview() {
+  el("preview").replaceChildren();
+  selected.forEach((file, i) => {
+    const warning = file.size > maxBytes ? " · above limit" : "";
+    const item = row("preview", file.name + " · " + file.size + " bytes" + warning);
+    action(item, "Remove", () => { selected.splice(i, 1); preview(); });
+  });
+  el("total").textContent = selected.reduce((sum, file) => sum + file.size, 0) + " bytes total";
+  el("submit").disabled = !selected.length || selected.some(file => file.size > maxBytes);
+}
+el("files").onchange = () => { selected = Array.from(el("files").files); preview(); };
+async function receipt() {
+  const id = el("batch").value;
+  const batch = await api("/batches/" + id);
+  if (id !== el("batch").value) return;
+  el("receipt").replaceChildren();
+  for (const file of batch.files) {
+    const item = row("receipt", [file.name, file.status, file.job_id, file.error].filter(Boolean).join(" · "));
+    if (file.status === "pending") action(item, "Cancel transfer", async () => {
+      transfers.get(file.id)?.abort();
+      await api("/uploads/" + file.id + "/cancel", "POST");
+      await receipt();
+    });
+  }
+}
+el("reopen").onclick = handle(receipt);
+el("submit").onclick = handle(async () => {
+  const files = selected;
+  selected = [];
+  el("files").value = "";
+  preview();
+  const batch = await api("/sources/" + el("sources").value + "/batches", "POST",
+                          {names: files.map(f => f.name)});
+  el("batch").value = batch.id;
+  const results = await Promise.allSettled(batch.files.map(async (file, index) => {
+    const controller = new AbortController();
+    transfers.set(file.id, controller);
+    try { await api("/uploads/" + file.id, "PUT", files[index], controller.signal); }
+    finally { transfers.delete(file.id); }
+  }).concat(receipt()));
+  await receipt();
+  await refresh();
+  const failed = results.find(r => r.status === "rejected" && r.reason.name !== "AbortError");
+  if (failed) throw failed.reason;
+});
+async function refresh() {
+  const source = el("sources").value;
+  const jobs = source ? await api("/sources/" + source + "/jobs") : [];
+  if (source !== el("sources").value) return;
+  el("jobs").replaceChildren();
+  for (const job of jobs) {
+    const item = row("jobs", [job.name, job.state, job.error, job.job_id].filter(Boolean).join(" · "));
+    const commands = job.state === "queued" ? ["urgent", "cancel"] : job.state === "failed" ? ["retry"] : [];
+    for (const op of commands) action(item, op, async () => {
+      await api("/jobs/" + job.job_id + "/" + op, "POST");
+      await refresh();
+    });
+  }
+}
+el("sources").onchange = el("refresh").onclick = handle(refresh);
+</script>
+</html>

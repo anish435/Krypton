@@ -93,3 +93,9 @@ Invoke-RestMethod "$base/units?source_id=$($source.id)&exact=sliding%20window" -
 ```
 
 See [architecture](docs/architecture.md), [traceability](docs/traceability.md) and [phase reports](docs/progress.md).
+
+## Development interface
+
+With the API and worker running, open http://127.0.0.1:8000 and enter the local token. Create a source, preview files, remove unwanted items, then upload. The batch ID reopens the receipt. Refresh jobs to see current states and use the queued or failed job controls. The browser test needs installed Google Chrome and Playwright from the pinned requirements.
+
+The upload cap defaults to 10 MiB per file and passages default to 100 words. Set KRYPTON_LIMIT_BYTES and KRYPTON_CHUNK_WORDS in the environment of both processes to change them. Batch transfers are bounded in memory and use separate requests. A cancelled transfer cannot create a job. Use PUT /jobs/{id}/replacement with raw bytes for an unlocked replacement.

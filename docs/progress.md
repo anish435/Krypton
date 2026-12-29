@@ -7,3 +7,9 @@ US01, US02, US03, US07 and US08 cover 10 criteria and 15 scenarios. The local ex
 Five tests passed in 6.48 seconds with PostgreSQL. The loopback demo returned two queued job IDs, then two ready results for sliding window. The PDF was on physical page 7 and the TXT match was in Section 2 at [10, 24). The test suite also exercised concurrent retries, expired claims and workspace isolation.
 
 Run the README demo and pytest tests/test_core.py. The next phase adds batches, queue controls and the development UI. The team search, authentication and worker integrations remain pending.
+
+## Phase 2
+
+US33–US38 and US45–US50 cover 24 criteria and 24 scenarios. Added batch migration 002, receipts, upload cancellation, source renaming, replacement and queue controls, a development page and tests/test_sprint.py. The first run exposed a foreign key ordering problem when replacing locked PDFs. Inserting the version before moving the current pointer fixed it. The final core and Sprint 1 run passed 13 tests in 18.03 seconds, including a real Chrome preview and a paused HTTP transfer.
+
+Run pytest tests and use the development interface in the README. The team frontend remains pending. Next comes monitored synchronization.

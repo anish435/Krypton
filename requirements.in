@@ -13,3 +13,4 @@ faster-whisper
 pytest
 httpx
 av==16.1.0  # Faster-Whisper 1.2.1 requires av.open(metadata_errors=...)
+playwright
