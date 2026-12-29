@@ -1,0 +1,76 @@
+import os
+from uuid import uuid4
+
+import pytest
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker
+
+from krypton import db
+from krypton.api import app
+
+
+@pytest.fixture(scope="session", autouse=True)
+def database():
+    schema = "test_" + uuid4().hex
+    original = db.engine
+    with original.begin() as connection:
+        connection.execute(text(f"CREATE SCHEMA {schema}"))
+    options = f"-csearch_path={schema}"
+    db.engine = create_engine(db.url, connect_args={"options": options})
+    db.Session = sessionmaker(db.engine, expire_on_commit=False)
+    os.environ["PGOPTIONS"] = options
+    try:
+        command.upgrade(Config("alembic.ini"), "head")
+        yield
+    finally:
+        db.engine.dispose()
+        db.engine = original
+        db.Session = sessionmaker(original, expire_on_commit=False)
+        os.environ.pop("PGOPTIONS", None)
+        with original.begin() as connection:
+            connection.execute(text(f"DROP SCHEMA {schema} CASCADE"))
+
+
+@pytest.fixture(autouse=True)
+def isolated(monkeypatch, tmp_path):
+    monkeypatch.setattr(db, "STORAGE", tmp_path / "storage")
+    monkeypatch.setenv("KRYPTON_STORAGE", str(db.STORAGE))
+    monkeypatch.setenv("KRYPTON_TOKEN", uuid4().hex)
+    with db.engine.begin() as connection:
+        tables = ", ".join(table.name for table in db.Base.metadata.tables.values())
+        connection.execute(text(f"TRUNCATE {tables}"))
+
+
+@pytest.fixture
+def client():
+    with TestClient(app, headers={"Authorization": "Bearer " + db.setting("KRYPTON_TOKEN")}) as api:
+        yield api
+
+
+@pytest.fixture
+def source(client):
+    return client.post("/sources", json={"name": "Course A"}).json()["id"]
+
+
+@pytest.fixture
+def upload(client, source):
+    def send(name, data, owner=source):
+        response = client.put(f"/sources/{owner}/files", params={"name": name}, content=data)
+        assert response.status_code == 202, response.text
+        return response.json()
+    return send
+
+
+@pytest.fixture
+def pdf():
+    import pymupdf
+
+    def make(pages, **options):
+        with pymupdf.open() as doc:
+            for value in pages:
+                doc.new_page().insert_text((72, 72), value)
+            return doc.tobytes(**options)
+    return make

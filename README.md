@@ -58,3 +58,38 @@ The tests create temporary PDF, DOCX, PNG, MP4 and WAV files. They check FastAPI
 The database check uses SQLAlchemy and psycopg to apply Alembic operations to a temporary table. The Redis check writes and reads a short-lived key. A Celery worker with the solo pool consumes a task from a dedicated Redis queue and returns the result through Redis.
 
 Keep credentials, model files, uploads and local data outside version control. Commit and push each completed milestone with a short descriptive message.
+## Part 1 local ingestion
+
+Start the services above. Add a private token to the existing .env once using PowerShell 7. Keep the existing database password. See .env.example for optional settings.
+
+```powershell
+if (!(Select-String -Path .env -Pattern '^KRYPTON_TOKEN=' -Quiet)) {
+    $token = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+    Add-Content .env "KRYPTON_TOKEN=$token" -Encoding utf8NoBOM
+}
+.venv\Scripts\python.exe -m alembic upgrade head
+.venv\Scripts\python.exe -m krypton.demo
+.venv\Scripts\python.exe -m pytest tests -q
+```
+
+The demo starts a temporary loopback server, uploads a real TXT and seven-page PDF to a new persistent source, and runs the worker in separate processes. Use an idle queue for the demo. Tests use an isolated PostgreSQL schema and temporary storage.
+
+Run the API and worker in separate terminals from the root.
+
+```powershell
+.venv\Scripts\python.exe -m uvicorn krypton.api:app --host 127.0.0.1 --port 8000
+.venv\Scripts\python.exe -m krypton.worker
+```
+
+Open http://127.0.0.1:8000/docs and use Authorize with the local token. The API accepts raw bytes. Example PowerShell requests with a token already loaded into $token.
+
+```powershell
+$headers = @{Authorization="Bearer $token"}
+$base = "http://127.0.0.1:8000"
+$source = Invoke-RestMethod "$base/sources" -Method Post -Headers $headers -ContentType application/json -Body '{"name":"Course A"}'
+$upload = Invoke-RestMethod "$base/sources/$($source.id)/files?name=notes.txt" -Method Put -Headers $headers -ContentType application/octet-stream -Body ([Text.Encoding]::UTF8.GetBytes("Section 2`nsliding window"))
+Invoke-RestMethod "$base/jobs/$($upload.job_id)" -Headers $headers
+Invoke-RestMethod "$base/units?source_id=$($source.id)&exact=sliding%20window" -Headers $headers
+```
+
+See [architecture](docs/architecture.md), [traceability](docs/traceability.md) and [phase reports](docs/progress.md).
