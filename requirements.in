@@ -1,0 +1,15 @@
+fastapi
+uvicorn
+sqlalchemy
+alembic
+psycopg[binary]
+celery[redis]
+redis
+pymupdf
+python-docx
+pytesseract
+pillow
+faster-whisper
+pytest
+httpx
+av==16.1.0  # Faster-Whisper 1.2.1 requires av.open(metadata_errors=...)

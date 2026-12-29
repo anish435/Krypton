@@ -1,0 +1,45 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+build/
+dist/
+
+# Local settings and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+credentials*.json
+secrets/
+.vscode/
+.idea/
+
+# Runtime data and model downloads
+uploads/
+data/
+storage/
+models/
+.cache/
+huggingface/
+*.bin
+*.onnx
+*.safetensors
+*.pt
+*.sqlite*
+*.log
+celerybeat-schedule*
+Thumbs.db
+.DS_Store
+
+# Local project notes
+/SESSION1.MD
