@@ -163,3 +163,39 @@ def test_US49_US50_queue(client, upload):
     assert worker.run_once()
     assert not worker.run_once()
     assert {r["content"] for r in client.get("/units").json()} == {"a", "b"}
+
+def test_search_passages_and_states(live, upload, pdf):
+    upload("notes.txt", b"Section 2\n<em>sliding window</em>")
+    upload("final.pdf", pdf([""] * 6 + ["sliding window"]))
+    while worker.run_once():
+        pass
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(channel="chrome", headless=True)
+        page = browser.new_page()
+        page.goto(live)
+        page.fill("#token", db.setting("KRYPTON_TOKEN"))
+        page.click("#login button")
+        query = page.locator("#query")
+        status = page.locator("#search-status")
+        results = page.locator("#results")
+
+        query.fill("sliding window")
+        query.press("Enter")
+        expect(results.locator("li")).to_have_count(2)
+        expect(results).to_contain_text("final.pdf · Page 7")
+        expect(results).to_contain_text("notes.txt · Section 2")
+        expect(results).to_contain_text("<em>sliding window</em>")
+        expect(results.locator("em")).to_have_count(0)
+
+        query.fill("absent phrase")
+        page.click("#search button")
+        expect(status).to_contain_text("No matching passages")
+        expect(results.locator("li")).to_have_count(0)
+
+        page.route("**/units?*", lambda route: route.fulfill(
+            status=503, json={"detail": "Service unavailable"}
+        ))
+        query.press("Enter")
+        expect(status).to_have_text("Search failed. Service unavailable")
+        browser.close()

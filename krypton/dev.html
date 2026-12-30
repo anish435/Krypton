@@ -14,12 +14,29 @@ button:disabled {opacity: .5; cursor: default}
 .primary {background: #00655f; color: white}
 li {overflow-wrap: anywhere; margin: .4em 0}
 output {display: block; color: #9c3217; overflow-wrap: anywhere}
+#search {display: flex; flex-wrap: wrap; gap: .4rem}
+#query {flex: 1; min-width: 0}
+#search-status {margin: .6rem 0; color: #365569}
+#search-status.error {color: #9c3217}
+#results {padding: 0; list-style: none}
+#results li {padding: .8rem 1rem; background: white; border-left: 3px solid #468c82; font-weight: 600}
+#results p {margin: .35rem 0 0; font-weight: 400; white-space: pre-wrap}
 </style>
 <h1>Krypton</h1>
 <form id="login"><label>Local token <input id="token" type="password" required></label>
 <button class="primary">Connect</button></form>
 <output id="message" role="status"></output>
 <main hidden>
+<section aria-labelledby="search-title">
+<h2 id="search-title">Search indexed content</h2>
+<form id="search" role="search">
+<input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
+<button class="primary">Search</button>
+</form>
+<output id="search-status" role="status"></output>
+<ol id="results"></ol>
+<button id="more" hidden>Load more</button>
+</section>
 <section>
 <h2>Sources</h2>
 <select id="sources" aria-label="Upload destination"></select>
@@ -94,6 +111,79 @@ function action(item, text, task) {
   button.onclick = handle(task);
   item.append(button);
 }
+const pageSize = 50;
+let searchRequest;
+let phrase = "";
+
+function timestamp(seconds) {
+  const whole = Math.floor(seconds);
+  const minutes = Math.floor(whole / 60);
+  const remainder = String(whole % 60).padStart(2, "0");
+  return minutes + ":" + remainder;
+}
+
+function locationLabel(hit) {
+  const loc = hit.location || {};
+  if (loc.page != null) return "Page " + loc.page;
+  if (loc.heading_path?.length) return loc.heading_path.join(" / ");
+  if (loc.section) return loc.section;
+  if (Number.isFinite(loc.start) && (loc.time_unit === "seconds" ||
+      ["mp4", "mov", "audio", "video"].includes(hit.type))) {
+    return timestamp(loc.start) + (Number.isFinite(loc.end) ? "–" + timestamp(loc.end) : "");
+  }
+  return "";
+}
+
+function showPassage(hit) {
+  const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
+  const item = row("results", label);
+  const passage = document.createElement("p");
+  passage.textContent = hit.content;
+  item.append(passage);
+}
+
+async function search() {
+  const status = el("search-status");
+  const results = el("results");
+  const more = el("more");
+  const offset = results.childElementCount;
+  const request = new AbortController();
+  searchRequest = request;
+  more.hidden = true;
+  status.classList.remove("error");
+  status.textContent = "Searching…";
+  const params = new URLSearchParams({exact: phrase, offset, limit: pageSize + 1});
+  try {
+    const hits = await api("/units?" + params, "GET", undefined, request.signal);
+    if (request.signal.aborted) return;
+    hits.slice(0, pageSize).forEach(showPassage);
+    more.hidden = hits.length <= pageSize;
+    const count = results.childElementCount;
+    status.textContent = count
+      ? count + (count === 1 ? " passage" : " passages") + " for “" + phrase + "”"
+      : "No matching passages for “" + phrase + "”.";
+  } catch (error) {
+    if (request.signal.aborted) return;
+    status.classList.add("error");
+    status.textContent = "Search failed. " + (error.message || "Check the connection and try again.");
+    more.hidden = !offset;
+  }
+}
+
+el("search").onsubmit = event => {
+  event.preventDefault();
+  searchRequest?.abort();
+  el("results").replaceChildren();
+  el("more").hidden = true;
+  phrase = el("query").value.trim();
+  if (!phrase) {
+    el("search-status").textContent = "Enter a phrase to search.";
+    return;
+  }
+  search();
+};
+el("more").onclick = search;
+
 async function sources(current) {
   const list = destinations = await api("/sources");
   el("sources").replaceChildren(...list.map(src => new Option(src.name, src.id)));
