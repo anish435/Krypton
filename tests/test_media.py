@@ -1,4 +1,5 @@
 import subprocess
+import sys
 from hashlib import sha256
 from io import BytesIO
 from uuid import UUID
@@ -116,7 +117,7 @@ def make_video(tmp_path, duration, audio=False):
 
 
 def test_US17_video(client, upload, tmp_path):
-    upload("silent.mp4", make_video(tmp_path, 120))
+    original = upload("silent.mp4", make_video(tmp_path, 120))
     upload("speech.mp4", make_video(tmp_path, 50, audio=True))
     while worker.run_once():
         pass
@@ -124,7 +125,10 @@ def test_US17_video(client, upload, tmp_path):
     silent = [r for r in hits if r["filename"] == "silent.mp4"]
     assert len(silent) == 12
     assert len({r["location"]["segment_id"] for r in silent}) == 12
-    assert len({r["version_id"] for r in silent}) == 1
+    status = client.get("/jobs/" + original["job_id"]).json()
+    assert status["state"] == "ready"
+    assert {r["version_id"] for r in silent} == {status["version_id"]}
+    assert video.probe(storage.path(UUID(status["version_id"]))) == (120, False)
     assert all(0 <= r["location"]["start"] < r["location"]["end"] <= 120 for r in silent)
     assert thumbnail(client, silent[7]).getpixel((30, 30))[0] > 200
     assert thumbnail(client, silent[6]).getpixel((30, 30))[2] > 200
@@ -134,6 +138,10 @@ def test_US17_video(client, upload, tmp_path):
     hit = next(r for r in speech if "selective" in r["content"].lower())
     assert "acknowledg" in hit["content"].lower()
     assert hit["location"]["start"] <= 42 < hit["location"]["end"]
+    matches = client.get("/units", params={"exact": "selective acknowledgement"}).json()
+    assert matches == [hit]
+    assert client.get("/units?exact=SELECTIVE%20ACKNOWLEDGEMENT").json() == [hit]
+    assert client.get("/units?exact=selective%20acknowledgements").json() == []
 
 
 def test_US54_resume(client, upload, tmp_path, monkeypatch):
@@ -184,3 +192,78 @@ def test_US54_changed(client, tmp_path, monkeypatch):
     worker.run_once()
     hits = client.get("/units").json()
     assert len(hits) == 1 and hits[0]["location"]["end"] == 5
+
+
+def video_worker(stop_after=0, ticket=None):
+    """Observe actual FFmpeg seeks and interrupt only after a committed checkpoint."""
+    code = """
+import os, sys, shlex
+from uuid import UUID
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+from krypton import worker
+seeks = []
+def audit(name, args):
+    if name == "subprocess.Popen" and "-frames:v" in args[1]:
+        command = shlex.split(args[1], posix=False) if isinstance(args[1], str) else args[1]
+        seeks.append(float(command[command.index("-ss") + 1]))
+        print(seeks[-1], flush=True)
+sys.addaudithook(audit)
+@event.listens_for(Session, "after_commit")
+def interrupt(session):
+    if len(seeks) == int(sys.argv[1]) and seeks:
+        os._exit(19)
+ticket = tuple(map(UUID, sys.argv[2:])) or worker.claim()
+assert ticket
+worker.process(*ticket)
+"""
+    result = subprocess.run([sys.executable, "-c", code, str(stop_after), *map(str, ticket or ())],
+                            capture_output=True, text=True, timeout=45)
+    assert result.returncode == (19 if stop_after else 0), result.stderr
+    return [float(s) for s in result.stdout.splitlines()]
+
+
+def test_US54_process_restart(client, upload, tmp_path):
+    job = upload("silent.mp4", make_video(tmp_path, 100))
+    assert video_worker(4) == [5, 15, 25, 35]
+    assert client.get("/units").json() == []
+    with db.Session.begin() as session:
+        current = session.get(db.Job, UUID(job["job_id"]))
+        assert current.state == "processing"
+        staged = session.query(db.Segment).filter_by(version_id=current.version_id).all()
+        assert len(staged) == 4 and all(storage.path(s.thumbnail).is_file() for s in staged)
+        current.lease = session.scalar(select(func.now()))
+    assert video_worker() == [45, 55, 65, 75, 85, 95]
+    hits = client.get("/units").json()
+    assert len(hits) == len({h["location"]["segment_id"] for h in hits}) == 10
+    assert {h["version_id"] for h in hits} == {str(current.version_id)}
+    assert {str(s.id) for s in staged} == {h["location"]["segment_id"] for h in hits[:4]}
+    with db.Session() as session:
+        assert sorted(a.state for a in session.query(db.Attempt)) == ["expired", "ready"]
+
+
+def test_US54_process_replaced(client, tmp_path, monkeypatch):
+    root = tmp_path / "approved"
+    root.mkdir()
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", str(root))
+    recording = root / "recording.mp4"
+    recording.write_bytes(make_video(tmp_path, 100))
+    owner = client.post("/folders", json={"name": "Video", "folder": "."}).json()["id"]
+    assert video_worker(4) == [5, 15, 25, 35]
+    with db.Session() as session:
+        job = session.query(db.Job).one()
+        ticket = job.id, job.attempt_id
+        old = {str(s.id) for s in session.query(db.Segment)}
+        assert len(old) == 4
+    recording.write_bytes(make_video(tmp_path, 20))
+    assert len(client.post(f"/sources/{owner}/sync").json()["jobs"]) == 1
+    assert video_worker(ticket=ticket) == []
+    assert not worker.finish(*ticket, [{"content": "stale", "location": {}}])
+    assert not client.get("/units").json()
+    with db.Session() as session:
+        assert session.query(db.Segment).count() == 0
+    assert video_worker() == [5, 15]
+    current = client.get("/units").json()
+    assert len(current) == 2
+    assert all(h["version_id"] != str(job.version_id) for h in current)
+    assert old.isdisjoint(h["location"]["segment_id"] for h in current)

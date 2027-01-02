@@ -24,6 +24,7 @@ def test_US01_US02_US03_upload_and_index(client, source, upload, pdf):
     assert not worker.run_once()
     hits = client.get("/units?exact=sliding%20window").json()
     assert len(hits) == 2
+    assert client.get("/units?exact=Sliding%20Window").json() == []
     by_type = {hit["type"]: hit for hit in hits}
     loc = by_type["txt"]["location"]
     assert loc["section"] == "Section 2"
