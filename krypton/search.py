@@ -233,7 +233,7 @@ def find(session, options):
     results = []
     for row in rows:
         hit = service.passage(row)
-        if mode:
+        if options.q is not None:
             hit["match"] = mode
         term = expansions.get(hit["source_id"])
         if term and term.casefold() in hit["content"].casefold():

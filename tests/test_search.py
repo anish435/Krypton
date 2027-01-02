@@ -25,6 +25,9 @@ def test_US55_case(client, upload):
     assert [r["content"] for r in hits(client, exact="RAM", case_sensitive=True)] == ["RAM"]
     assert {r["content"] for r in hits(client, exact="ram", case_sensitive=False)} == {"RAM", "ram"}
     assert [r["content"] for r in hits(client, exact="ram")] == ["ram"]
+    original = next(row for row in client.get("/units").json() if row["content"] == "ram")
+    assert client.get("/units?exact=ram").json() == [original]
+    assert hits(client, mode="exact", q="ram") == [{**original, "match": "exact"}]
 
 
 def test_US58_literal(client, upload):
