@@ -332,3 +332,93 @@ def test_US14_heading(address, page):
         expect(viewer).to_contain_text("labs.docx · Second · Course A")
         expect(viewer.locator("mark")).to_have_text("token rotation")
         assert api.get("/units?exact=token%20rotation").json()[0]["location"]["heading_path"] == ["Second"]
+
+
+def test_US57_US59_search_controls(address, page):
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        for name, body in [("code.txt", b"Python code"), ("animal.txt", b"Python snake"),
+                           ("lab-seven.txt", b"unrelated notes")]:
+            api.put(f"/sources/{owner}/files", params={"name": name}, content=body).raise_for_status()
+            worker.process(*worker.claim())
+        login(page, address)
+        page.locator("summary").click()
+        page.fill("#exclude-term", "snake")
+        search(page, "Python")
+        rows = page.locator("#results li")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Python code")
+        page.click("#clear-term")
+        expect(rows).to_have_count(2)
+        expect(page.locator("#query")).to_have_value("Python")
+        search(page, "lab-seven")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        page.select_option("#mode", "filename")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("lab-seven.txt · Course A · Filename match")
+
+
+def test_US10_switch(address, page, tmp_path, monkeypatch, pdf):
+    monkeypatch.setenv("KRYPTON_EMBEDDINGS", str(tmp_path))
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        api.put(f"/sources/{owner}/files?name=final2.pdf", content=pdf(["sliding window"])).raise_for_status()
+        process_one()
+        login(page, address)
+        page.select_option("#mode", "semantic")
+        search(page, "sliding window")
+        expect(page.locator("#search-status")).to_contain_text("Semantic search unavailable")
+        page.click("#use-exact")
+        expect(page.locator("#query")).to_have_value("sliding window")
+        expect(page.locator("#results li")).to_have_count(1)
+        expect(page.locator("#results")).to_contain_text("final2.pdf")
+
+
+def test_US16_preview(address, page):
+    from PIL import Image
+    from io import BytesIO
+    from uuid import uuid4
+
+    image = BytesIO()
+    Image.new("RGB", (900, 600), "red").save(image, "JPEG")
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course B"}).json()["id"]
+        for name, data in [("008.jpg", image.getvalue()), ("bad.jpg", b"\xff\xd8\xffbad")]:
+            result = api.put(f"/sources/{owner}/files", params={"name": name}, content=data).json()
+            process_one()
+        assert api.get("/jobs/" + result["job_id"]).json()["state"] == "failed"
+        hit, = api.get("/units").json()
+        url = f"/units/{hit['unit_id']}/original?version_id={hit['version_id']}"
+        assert api.get(url).content == image.getvalue()
+        assert api.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert api.get(url.split("?")[0], params={"version_id": str(uuid4())}).status_code == 404
+        login(page, address)
+        page.select_option("#mode", "filename")
+        search(page, "008.jpg")
+        page.get_by_role("button", name="Open", exact=True).click()
+        viewer = page.locator("#viewer")
+        expect(viewer).to_contain_text("008.jpg · Course B")
+        expect(viewer.locator("img")).to_have_count(2)
+        assert viewer.locator("img").evaluate_all(
+            "async imgs => Promise.all(imgs.map(async i => {await i.decode(); return i.naturalWidth}))"
+        ) == [768, 900]
+
+
+def test_rapid_queries(address, page):
+    with server(address) as api:
+        source = api.post("/sources", json={"name": "Test"}).json()["id"]
+        api.put(f"/sources/{source}/files?name=test.txt", content=b"first phrase\nsecond phrase").raise_for_status()
+        worker.process(*worker.claim())
+        login(page, address)
+        delayed = []
+        page.route("**/units?*q=first*", lambda route: delayed.append(route))
+        page.route("**/units?*q=second*", lambda route: route.continue_())
+        with page.expect_request("**/units?*q=first*"):
+            search(page, "first")
+        search(page, "second")
+        expect(page.locator("#results li")).to_have_count(1)
+        assert len(delayed) == 1
+        delayed[0].continue_()
+        expect(page.locator("#results")).to_contain_text("second phrase")
+        expect(page.locator("#search-status")).to_contain_text("second")
+        assert "first phrase" not in page.locator("#results").inner_text()

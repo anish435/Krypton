@@ -51,3 +51,11 @@ The worker publishes units in the same transaction that sets ready. A failed ext
 Video checkpoints are durable per version and interval. A restarted worker reuses committed intervals from the current version and decodes missing intervals. The final set becomes visible together. Exact phrase search applies case-insensitive matching to MP4 and MOV transcripts and case-sensitive matching to document text. Both paths escape literal wildcard characters. The visual representation remains available through the version-checked thumbnail endpoint.
 
 See the [E2 scenarios and dependency status](e2.md).
+
+## E3 search
+
+The shared publication query supplies current, ready units for every mode. Text search uses literal SQL predicates or passage-local token matching. Source, type and exclusion filters precede ranking and pagination. A glossary belongs to one source and is opt-in. Migration 005 adds the source and term uniqueness constraint.
+
+A standalone image stores its recognized English label and oriented thumbnail in one unit. The label is available in image_text mode. The backfill endpoint checks the version before and after OCR. Speech uses only the transcript of each video interval. Visual retrieval reads thumbnail pixels and uses an optional local CLIP encoder. Reference bytes remain in memory. Model caches hold loaded weights only.
+
+Hybrid search combines the available rankings by unit ID. It preserves different units with identical text and reports missing methods. The context scorer uses local Potion embeddings and a bounded wait. Inference results are rechecked against the publication query. Saved references use the unit and version IDs. See the [E3 report](e3.md) for scoring rules and evidence.

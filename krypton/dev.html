@@ -32,10 +32,21 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <form id="search" role="search">
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
-<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="semantic">Semantic</option></select>
+<button type="button" id="upload-shortcut">Upload</button>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="hybrid">Combined</option><option value="visual">Visual</option><option value="reference">Reference image</option><option value="speech">Speech</option><option value="image_text">Image labels</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
+<input type="file" id="reference" aria-label="Reference image" accept="image/png,image/jpeg" hidden>
+<label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
+<label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
+<details><summary>Search options</summary>
+<label id="context-option" hidden><input type="checkbox" id="contextual"> Rank in context</label>
+<label id="glossary-option"><input type="checkbox" id="glossary"> Use course glossary</label>
+<label>Exclude <input id="exclude-term" maxlength="500"></label>
+<button type="button" id="clear-term">Clear exclusion</button>
+</details>
 </form>
 <output id="search-status" role="status"></output>
 <button id="retry-search" hidden>Retry</button>
+<button id="use-exact" hidden>Search exact phrase</button>
 <button id="saved" hidden>Open saved result</button>
 <div id="viewer" role="status"></div>
 <ol id="results"></ol>
@@ -150,7 +161,21 @@ let opening;
 
 function clearViewer() {
   opening?.abort();
+  for (const image of el("viewer").querySelectorAll("img")) URL.revokeObjectURL(image.src);
   el("viewer").replaceChildren();
+}
+
+async function previewImage(hit, part, signal) {
+  const url = "/units/" + hit.unit_id + "/" + part + "?version_id=" + hit.version_id;
+  const response = await fetch(url, {headers: {Authorization: "Bearer " + token}, signal});
+  if (!response.ok) throw Error("Image unavailable");
+  const blob = await response.blob();
+  if (signal.aborted) return;
+  const image = document.createElement("img");
+  image.style.maxWidth = "100%";
+  image.alt = hit.filename + " · " + part;
+  image.src = URL.createObjectURL(blob);
+  el("viewer").append(image);
 }
 
 async function openResult(ref, match = "") {
@@ -175,9 +200,12 @@ async function openResult(ref, match = "") {
       passage.textContent = hit.content;
     }
     viewer.append(heading, passage);
+    if (hit.artifact) await previewImage(hit, "thumbnail", request.signal);
+    if (hit.location?.image) await previewImage(hit, "original", request.signal);
 
   } catch (error) {
     if (request.signal.aborted) return;
+    clearViewer();
     viewer.textContent = error.status === 404
       ? "Source missing or version unavailable. " : "Could not open result. " + error.message;
     action(viewer, "New search", () => el("query").focus());
@@ -189,7 +217,12 @@ el("saved").hidden = !localStorage.getItem(savedKey);
 el("saved").onclick = handle(() => openResult(JSON.parse(localStorage.getItem(savedKey))));
 function showPassage(hit) {
   const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
-  const item = row("results", label);
+  const item = row("results", hit.match === "filename" ? label + " · Filename match" : label);
+  if (hit.match === "image_text") item.append(" · Image label");
+  if (hit.match === "visual" || hit.match === "reference") item.append(" · Visual match");
+  if (hit.match === "speech") item.append(" · Speech");
+  if (hit.evidence) item.append(" · " + hit.evidence.join(", "));
+  if (hit.expansion) item.append(" · Glossary match: " + hit.expansion);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
   item.dataset.unit = hit.unit_id;
@@ -214,22 +247,36 @@ async function search() {
   more.hidden = true;
   status.classList.remove("error");
   status.textContent = "Searching…";
-  el("retry-search").hidden = true;
-  const params = new URLSearchParams({[el("mode").value]: phrase, offset, limit: pageSize + 1});
+  el("retry-search").hidden = el("use-exact").hidden = true;
+  const mode = el("mode").value;
+  const params = new URLSearchParams({mode, q: phrase, offset, limit: pageSize + 1});
+  if (el("exclude-term").value.trim()) params.set("exclude", el("exclude-term").value.trim());
+  if (mode === "exact" && el("glossary").checked) params.set("glossary", "true");
+  if (mode === "hybrid" && el("contextual").checked) params.set("contextual", "true");
+  if (mode === "proximity") params.set("gap", el("gap").value);
+  if (el("mode").value === "exact" && el("case").value) {
+    params.set("case_sensitive", el("case").value);
+  }
   try {
-    const hits = await api("/units?" + params, "GET", undefined, request.signal);
+    const response = mode === "reference"
+      ? await api("/units/reference?" + new URLSearchParams({offset, limit: pageSize + 1}),
+                  "POST", el("reference").files[0], request.signal)
+      : await api("/units?" + params, "GET", undefined, request.signal);
     if (request.signal.aborted) return;
+    const hits = response.hits || response;
     hits.slice(0, pageSize).forEach(showPassage);
     more.hidden = hits.length <= pageSize;
     const count = results.childElementCount;
     status.textContent = count
       ? count + (count === 1 ? " passage" : " passages") + " for “" + phrase + "”"
       : "No matching passages for “" + phrase + "”.";
+    if (response.notices?.length) status.textContent += " · " + response.notices.join(" · ");
   } catch (error) {
     if (request.signal.aborted) return;
     status.classList.add("error");
     status.textContent = "Search failed. " + (error.message || "Check the connection and try again.");
     el("retry-search").hidden = false;
+    el("use-exact").hidden = !(error.status === 503 && mode === "semantic");
   }
 }
 
@@ -238,6 +285,11 @@ el("search").onsubmit = event => {
   resetResults();
   el("more").hidden = true;
   phrase = el("query").value.trim();
+  if (el("mode").value === "reference") {
+    const file = el("reference").files[0];
+    if (!file) return;
+    phrase = file.name;
+  }
   if (!phrase) {
     el("search-status").textContent = "Enter a phrase to search.";
     return;
@@ -251,9 +303,26 @@ function resetResults() {
   el("search-status").textContent = "";
   el("more").hidden = el("retry-search").hidden = true;
 }
-el("mode").onchange = () => {
+el("use-exact").onclick = () => {
+  el("mode").value = "exact";
+  el("mode").onchange();
+};
+el("contextual").onchange = el("glossary").onchange = () => el("search").requestSubmit();
+el("clear-term").onclick = () => {
+  el("exclude-term").value = "";
+  el("search").requestSubmit();
+};
+el("gap").onchange = el("case").onchange = el("mode").onchange = () => {
+  const reference = el("mode").value === "reference";
+  el("query").hidden = reference;
+  el("query").required = !reference;
+  el("reference").hidden = !reference;
+  el("context-option").hidden = el("mode").value !== "hybrid";
+  el("glossary-option").hidden = el("mode").value !== "exact";
+  el("gap-control").hidden = el("mode").value !== "proximity";
+  el("case-control").hidden = el("mode").value !== "exact";
   resetResults();
-  if (el("query").value.trim()) el("search").requestSubmit();
+  if (!reference && el("query").value.trim()) el("search").requestSubmit();
 };
 el("more").onclick = el("retry-search").onclick = search;
 
@@ -290,7 +359,8 @@ function preview() {
   el("total").textContent = selected.reduce((sum, file) => sum + file.size, 0) + " bytes total";
   el("submit").disabled = !selected.length || selected.some(file => file.size > maxBytes);
 }
-el("files").onchange = () => { selected = Array.from(el("files").files); preview(); };
+el("upload-shortcut").onclick = () => el("files").click();
+el("files").onchange = () => { selected = Array.from(el("files").files); preview(); el("preview").scrollIntoView({block: "center"}); };
 async function receipt() {
   const id = el("batch").value;
   const batch = await api("/batches/" + id);

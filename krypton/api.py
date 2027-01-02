@@ -10,10 +10,11 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
-from . import db, semantic, service, storage, sync
-from .db import Batch, Job, Receipt, Source, Unit, Version
+from . import db, extract, search, service, storage, sync
+from .db import Batch, GlossaryEntry, Job, Receipt, Source, Unit, Version
 
 
 def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
@@ -53,6 +54,25 @@ def sources():
         rows = session.scalars(select(Source).where(Source.workspace == db.WORKSPACE, Source.connected))
         return [{"id": item.id, "name": item.name, "folder": item.folder,
                  "paused": item.paused, "exclusions": item.exclusions} for item in rows]
+
+
+class GlossaryInput(BaseModel):
+    expansion: str = Field(min_length=1, max_length=200)
+
+
+@router.put("/sources/{source_id}/glossary/{term}")
+def define_term(source_id: UUID, term: str, body: GlossaryInput):
+    term = term.strip().casefold()
+    expansion = body.expansion.strip()
+    if not term or len(term) > 64 or not term.isalnum() or not expansion:
+        raise HTTPException(422, "Enter a short abbreviation and its expansion")
+    with db.Session.begin() as session:
+        service.source(session, source_id, lock=True)
+        statement = insert(GlossaryEntry).values(source_id=source_id, term=term, expansion=expansion)
+        session.execute(statement.on_conflict_do_update(
+            index_elements=["source_id", "term"], set_={"expansion": expansion}
+        ))
+    return {"term": term, "expansion": expansion}
 
 
 @router.put("/sources/{source_id}/files", status_code=202)
@@ -101,32 +121,10 @@ def retry(job_id: UUID):
 
 
 @router.get("/units", dependencies=[Depends(no_store)])
-def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500),
-          semantic_query: str | None = Query(None, alias="semantic", min_length=1, max_length=500),
-          kind: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
-    """List ready units or search by one nonblank exact or semantic phrase."""
-    if exact is not None and semantic_query is not None:
-        raise HTTPException(422, "Choose one search mode")
-    if any(value is not None and not value.strip() for value in (exact, semantic_query)):
-        raise HTTPException(422, "Enter a nonblank query")
-    query = service.published()
-    if source_id:
-        query = query.where(Source.id == source_id)
-    if kind:
-        query = query.where(Version.kind == kind)
-    if exact:
-        # Speech recognition supplies sentence casing independently of the spoken words.
-        transcript = Version.kind.in_(("mp4", "mov"))
-        query = query.where(or_(
-            and_(transcript, Unit.content.icontains(exact, autoescape=True)),
-            and_(~transcript, Unit.content.contains(exact, autoescape=True)),
-        ))
+def units(options: search.Options = Query()):
+    """List ready units or search with mode and q, or the legacy exact and semantic parameters."""
     with db.Session() as session:
-        if semantic_query:
-            return semantic.rank(session, query, semantic_query, offset, limit)
-        return [service.passage(row) for row in session.execute(
-            query.order_by(Version.id, Unit.ordinal).offset(offset).limit(limit)
-        )]
+        return search.find(session, options)
 
 
 @router.get("/units/{unit_id}", dependencies=[Depends(no_store)])
@@ -311,6 +309,50 @@ def thumbnail(unit_id: UUID, version_id: UUID):
             raise HTTPException(404, "Thumbnail unavailable")
         return FileResponse(storage.path(row[-1].artifact), media_type="image/png",
                             headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/units/{unit_id}/ocr")
+def backfill_ocr(unit_id: UUID, version_id: UUID):
+    query = service.published().where(Unit.id == unit_id, Version.id == version_id,
+                                      Version.kind.in_(search.IMAGES))
+    with db.Session() as session:
+        row = session.execute(query).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        if row[-1].representation != "thumbnail-png-v1":
+            return service.passage(row)
+        data = storage.read(row[2])
+        kind = row[2].kind
+    label = extract.image_label(extract.thumbnail(data, kind))
+    with db.Session.begin() as session:
+        row = session.execute(query.with_for_update(of=[Source, Unit])).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        unit = row[-1]
+        if unit.representation == "thumbnail-png-v1":
+            unit.content = label
+            unit.representation = "thumbnail-png-v1+ocr-eng-v1"
+        return service.passage(row)
+
+
+@router.post("/units/reference", dependencies=[Depends(no_store)])
+async def reference(request: Request, source_id: UUID | None = None,
+                    offset: int = Query(0, ge=0), limit: int = Query(5, ge=1, le=500)):
+    data = await receive(request)
+    return await run_in_threadpool(search.reference, data, source_id, offset, limit)
+
+
+@router.get("/units/{unit_id}/original", dependencies=[Depends(no_store)])
+def original_image(unit_id: UUID, version_id: UUID):
+    with db.Session() as session:
+        row = session.execute(service.published().where(
+            Unit.id == unit_id, Version.id == version_id, Version.kind.in_(search.IMAGES)
+        )).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        media = "image/png" if row[2].kind == "png" else "image/jpeg"
+        return Response(storage.read(row[2]), media_type=media,
+                        headers={"Cache-Control": "private, no-store"})
 
 
 app.include_router(router)
