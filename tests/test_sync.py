@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+import os
 import subprocess
 import sys
 import time
@@ -59,12 +60,14 @@ def test_US11_US12_US13_sync(client, root, connect, pdf):
     assert [r["content"] for r in client.get("/units").json()] == ["unaffected"]
     worker.run_once()
     assert client.get("/units?exact=rotating%20token").json()[0]["location"]["page"] == 7
+    assert client.get("/units?exact=sliding%20window").json() == []
     assert not client.get("/units?exact=sliding%20window").json()
     path.write_bytes(b"%PDF-1.7\nbad")
     client.post(source + "/sync")
     worker.run_once()
     assert [r["content"] for r in client.get("/units").json()] == ["unaffected"]
-    assert "failed" in [r["state"] for r in client.get(source + "/jobs").json()]
+    failed = [r["name"] for r in client.get(source + "/jobs").json() if r["state"] == "failed"]
+    assert failed == ["final2.pdf"]
     path.write_bytes(pdf(["unaffected"]))
     client.post(source + "/sync")
     worker.run_once()
@@ -283,3 +286,59 @@ def test_partial_snapshot_failure(client, root, connect, monkeypatch):
     assert not list(db.STORAGE.glob("*"))
     assert client.get(source + "/jobs").json() == []
     assert len(client.post(source + "/sync").json()["jobs"]) == 2
+
+
+def test_US12_US43_reuse(client, root, connect):
+    path = root / "notes.txt"
+    path.write_bytes(b"first")
+    source = connect()
+    drain()
+    stamp = path.stat().st_mtime_ns
+    path.write_bytes(b"other")
+    os.utime(path, ns=(stamp, stamp))
+    assert path.stat().st_mtime_ns == stamp
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    assert not client.get("/units").json()
+    drain()
+    hit, = client.get("/units").json()
+    assert hit["content"] == "other"
+    ref = f"/units/{hit['unit_id']}?version_id={hit['version_id']}"
+    path.rename(root / "renamed.txt")
+    assert not client.post(source + "/sync").json()["jobs"]
+    assert client.get("/units").json() == [{**hit, "filename": "renamed.txt"}]
+    path.write_text("replacement")
+    assert len(client.post(source + "/sync").json()["jobs"]) == 1
+    drain()
+    assert client.get(ref).json() == {**hit, "filename": "renamed.txt"}
+    fresh, = client.get("/units?exact=replacement").json()
+    assert fresh["file_id"] != hit["file_id"]
+
+
+def test_US43_ambiguous_links(client, root, connect):
+    path = root / "one.txt"
+    path.write_text("shared")
+    other = root / "two.txt"
+    other.hardlink_to(path)
+    source = connect()
+    original = {row["file_id"] for row in client.get(source + "/jobs").json()}
+    path.rename(root / "a.txt")
+    other.rename(root / "b.txt")
+    assert len(client.post(source + "/sync").json()["jobs"]) == 2
+    assert original.isdisjoint(row["file_id"] for row in client.get(source + "/jobs").json())
+
+
+def test_US12_US13_late_publication(client, root, connect):
+    path = root / "queued.txt"
+    path.write_text("initial")
+    source = connect()
+    for action in ("replace", "delete"):
+        ticket = worker.claim()
+        if action == "replace":
+            path.write_text("revision")
+        else:
+            path.unlink()
+        assert client.post(source + "/sync").json()["state"] == "complete"
+        assert not worker.finish(*ticket, [{"content": "stale", "location": {}}])
+        with db.Session() as session:
+            assert session.scalar(select(func.count()).select_from(db.Unit)) == 0
+        assert not client.get("/units").json()
