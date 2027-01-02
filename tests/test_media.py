@@ -35,7 +35,11 @@ def test_US14_US52_docx(client, upload, pdf):
     assert text[loc["start"]:loc["end"]] == "token rotation"
     intro = client.get("/units?exact=Introduction").json()[0]
     assert intro["location"] == {"heading_path": [], "start": 0, "end": 12}
-    assert "Corrupt DOCX" in client.get("/jobs/" + damaged["job_id"]).json()["error"]
+    failure = client.get("/jobs/" + damaged["job_id"]).json()
+    assert failure["state"] == "failed" and "Corrupt DOCX" in failure["error"]
+    with db.Session() as session:
+        assert session.query(db.Unit).filter_by(version_id=failure["version_id"]).count() == 0
+    assert {r["filename"] for r in client.get("/units?exact=window%20size").json()} == {"notes.txt", "notes.pdf"}
     assert len(client.get("/units?exact=window%20size").json()) == 2
 
 
@@ -58,6 +62,7 @@ def test_US51_ocr(client, upload):
     hits = client.get("/units?exact=token%20bucket").json()
     assert sorted(h["filename"] for h in hits) == ["mixed.pdf", "scan.pdf"]
     assert all(h["location"]["page"] == 3 for h in hits)
+    assert len(client.get("/units").json()) == 2
 
 
 def thumbnail(client, hit):

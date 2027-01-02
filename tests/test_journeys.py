@@ -307,3 +307,28 @@ def test_US08_exact_restart(address, page, pdf):
         expect(page.locator("#search-status")).to_contain_text("No matching passages")
         expect(page.locator("#query")).to_have_value("nonexistent-term-771")
         assert len(list(db.STORAGE.iterdir())) == 4
+
+
+def test_US14_heading(address, page):
+    from io import BytesIO
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("First", 1)
+    doc.add_paragraph("other")
+    doc.add_heading("Second", 1)
+    doc.add_paragraph("token rotation")
+    data = BytesIO()
+    doc.save(data)
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        path = f"/sources/{owner}/files"
+        api.put(path, params={"name": "labs.docx"}, content=data.getvalue()).raise_for_status()
+        process_one()
+        login(page, address)
+        search(page, "token rotation")
+        page.get_by_role("button", name="Open", exact=True).click()
+        viewer = page.locator("#viewer")
+        expect(viewer).to_contain_text("labs.docx · Second · Course A")
+        expect(viewer.locator("mark")).to_have_text("token rotation")
+        assert api.get("/units?exact=token%20rotation").json()[0]["location"]["heading_path"] == ["Second"]
