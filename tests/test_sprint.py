@@ -198,7 +198,9 @@ def test_US49_US50_queue(client, upload):
     client.post(f"/jobs/{a}/urgent")
     assert client.get(f"/jobs/{b}").json()["state"] == "processing"
     worker.process(*first)
-    assert client.post(f"/jobs/{b}/cancel").json()["state"] == "ready"
+    result = client.post(f"/jobs/{b}/cancel").json()
+    assert result["state"] == "ready" and result["message"] == "Job already finished"
+    assert client.get("/units?exact=b").json()[0]["version_id"] == result["version_id"]
     assert worker.run_once()
     assert not worker.run_once()
     assert {r["content"] for r in client.get("/units").json()} == {"a", "b"}
