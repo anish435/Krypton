@@ -25,7 +25,7 @@ def database():
     os.environ["PGOPTIONS"] = options
     try:
         command.upgrade(Config("alembic.ini"), "head")
-        yield
+        yield schema
     finally:
         db.engine.dispose()
         db.engine = original
@@ -39,11 +39,16 @@ def database():
 
 
 @pytest.fixture(autouse=True)
-def isolated(monkeypatch, tmp_path):
+def isolated(database, monkeypatch, tmp_path):
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", "")
     monkeypatch.setattr(db, "STORAGE", tmp_path / "storage")
     monkeypatch.setenv("KRYPTON_STORAGE", str(db.STORAGE))
     monkeypatch.setenv("KRYPTON_TOKEN", uuid4().hex)
     with db.engine.begin() as connection:
+        if connection.scalar(text("SHOW search_path")) != database or (
+            connection.scalar(text("SELECT current_schema()")) != database
+        ):
+            raise RuntimeError("Refusing to truncate outside the disposable schema")
         tables = ", ".join(table.name for table in db.Base.metadata.tables.values())
         connection.execute(text(f"TRUNCATE {tables}"))
 
