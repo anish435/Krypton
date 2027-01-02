@@ -33,3 +33,9 @@ Run the README setup, demo and full suite. The next milestone is team integratio
 ## E1 follow-up
 
 The [scenario matrix and verification report](e1.md) supersede earlier E1 counts. The local baseline passed 48 tests. The final suite passed 74, including the local semantic and saved-result deletion checks. All 36 E1 scenarios passed. Full prerequisite verification and team acceptance remain open.
+
+## E2 verification
+
+The [E2 report](e2.md) records 35 passing scenarios, 29 passing criteria and 11 verified stories. The 120-operation queue model and 120 race repetitions passed. Exact transcript search now tolerates sentence capitalization. Late cancellation returns the terminal job state with a message. A worker interrupted after four checkpoints resumed at the fifth interval.
+
+Visual search and the full PDF viewer remain open prerequisites. The team still needs review, CI, shared-build verification and OpenProject evidence.

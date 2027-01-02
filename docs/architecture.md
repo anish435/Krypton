@@ -41,3 +41,13 @@ The initial exclusions are validated and saved with the source before its first 
 Exact and semantic search share `service.published()`. The optional local Potion model embeds current text in batches of 128 on CPU. Cosine scores at least 0.20 qualify, with unit UUID breaking ties. The threshold is a local fixture choice. The API rechecks selected IDs against the publication predicate after inference. Concurrent changes can shorten a page. Only model state is cached. Each query scans eligible text, so cost grows with collection size.
 
 Save stores one unit/version UUID pair in browser local storage. Open resolves both under the current bearer token and workspace. A missing or superseded result clears the passage and offers a new search. Previously displayed text can remain on screen until refresh or another search after an external scan. Reopening always checks the server. Unit responses request private, no-store caching.
+
+## E2 indexing and recovery
+
+A queued job has one current version. Claiming it creates an attempt with a lease. Cancellation and claim compete for the same job row. A completed job returns its terminal state and a message after a late cancellation. Urgent status changes the order of waiting jobs. A running attempt retains its ID.
+
+The worker publishes units in the same transaction that sets ready. A failed extraction publishes zero units. A retry of the same job creates a new attempt. An unlocked replacement creates a distinct version and job. Publication checks the current file, connected source, lease and attempt. A stale worker cannot publish after replacement or lease expiry.
+
+Video checkpoints are durable per version and interval. A restarted worker reuses committed intervals from the current version and decodes missing intervals. The final set becomes visible together. Exact phrase search applies case-insensitive matching to MP4 and MOV transcripts and case-sensitive matching to document text. Both paths escape literal wildcard characters. The visual representation remains available through the version-checked thumbnail endpoint.
+
+See the [E2 scenarios and dependency status](e2.md).
