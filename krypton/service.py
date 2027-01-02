@@ -2,7 +2,7 @@ from hashlib import sha256
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -45,7 +45,22 @@ def snapshot(session: Session, item: File, name: str, data: bytes, kind: str) ->
     session.add(job)
     session.flush()
     storage.save(version.id, data)
+    # Track only files this transaction created. A rolled-back scan or upload
+    # must discard snapshots even if a previous write in the same scan succeeded.
+    session.info.setdefault("snapshots", []).append(storage.path(version.id))
     return job
+
+
+@event.listens_for(Session, "after_rollback")
+def discard_snapshots(session):
+    for path in session.info.pop("snapshots", []):
+        path.unlink(missing_ok=True)
+
+
+@event.listens_for(Session, "after_commit")
+def release_snapshots(session):
+    if not session.in_nested_transaction():
+        session.info.pop("snapshots", None)
 
 
 def submit(session: Session, owner: Source, name: str, data: bytes) -> dict:

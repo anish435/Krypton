@@ -6,6 +6,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
@@ -202,19 +203,27 @@ def cancel_upload(upload_id: UUID):
         return receipt_info(item)
 
 
-@router.put("/uploads/{upload_id}")
-async def transfer(upload_id: UUID, request: Request):
+def transfer_status(upload_id: UUID):
     with db.Session() as session:
         item, _ = pending(session, upload_id)
-        if item.state != "pending":
-            return receipt_info(item)
-    error = None
+        return receipt_info(item)
+
+
+@router.put("/uploads/{upload_id}")
+async def transfer(upload_id: UUID, request: Request):
+    existing = await run_in_threadpool(transfer_status, upload_id)
+    if existing["status"] != "pending":
+        return existing
     try:
         data = await receive(request)
     except ClientDisconnect:
-        return cancel_upload(upload_id)
+        return await run_in_threadpool(cancel_upload, upload_id)
     except HTTPException as exc:
-        error = exc.detail
+        return await run_in_threadpool(complete_transfer, upload_id, b"", exc.detail)
+    return await run_in_threadpool(complete_transfer, upload_id, data)
+
+
+def complete_transfer(upload_id: UUID, data: bytes, error: str | None = None):
     with db.Session.begin() as session:
         item, owner = pending(session, upload_id, lock=True)
         if item.state != "pending":
@@ -222,11 +231,14 @@ async def transfer(upload_id: UUID, request: Request):
         if not error:
             try:
                 service.source(session, owner.id, lock=True)
-                result = service.submit(session, owner, item.name, data)
+                with session.begin_nested():
+                    result = service.submit(session, owner, item.name, data)
                 item.state = result["status"]
                 item.job_id = result["job_id"]
             except storage.InvalidFile as exc:
                 error = str(exc)
+            except OSError:
+                error = "Could not store file. Check local storage and retry."
         if error:
             item.state = "rejected"
             item.error = error

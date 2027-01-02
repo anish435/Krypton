@@ -8,7 +8,10 @@ import pytest
 import uvicorn
 from playwright.sync_api import expect, sync_playwright
 
-from krypton import db, worker
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import Session
+
+from krypton import db, storage, worker
 from krypton.api import app
 
 
@@ -124,10 +127,11 @@ def test_US38_cancel(live, client, source, pdf):
         future = pool.submit(httpx.put, live + first, content=partial(), headers=headers, trust_env=False)
         assert started.wait(5)
         assert client.post(first + "/cancel").json()["status"] == "cancelled"
-        assert client.put(second, content=b"other").json()["job_id"]
+        assert client.post(first + "/cancel").json()["status"] == "cancelled"
+        assert httpx.put(live + second, content=b"other", headers=headers, trust_env=False).json()["job_id"]
         resume.set()
         assert future.result().json()["status"] == "cancelled"
-    assert len(list(db.STORAGE.iterdir())) == 1
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"other"]
     assert len(client.get(f"/sources/{source}/jobs").json()) == 1
 
 
@@ -217,3 +221,69 @@ def test_search_passages_and_states(live, upload, pdf):
         query.press("Enter")
         expect(status).to_have_text("Search failed. Service unavailable")
         browser.close()
+
+
+def test_US38_interrupted(live, client, source):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["cut.txt"]}).json()
+    path = "/uploads/" + receipt["files"][0]["id"]
+    host, port = live.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        token = db.setting("KRYPTON_TOKEN")
+        sock.sendall((f"PUT {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                      "Content-Length: 10\r\n\r\nabcde").encode())
+        sock.shutdown(socket.SHUT_WR)
+        sock.recv(1024)
+    deadline = time.monotonic() + 5
+    while client.get("/batches/" + receipt["id"]).json()["files"][0]["status"] != "cancelled":
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    assert not client.get(f"/sources/{source}/jobs").json()
+    assert not list(db.STORAGE.glob("*"))
+
+
+def test_US38_commit(client, source):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["race.txt"]}).json()
+    path = "/uploads/" + receipt["files"][0]["id"]
+    writing, cancelling = threading.Event(), threading.Event()
+
+    def boundary(session):
+        if session.info.get("snapshots") and not session.in_nested_transaction():
+            writing.set()
+            assert cancelling.wait(5)
+
+    def locked(connection, cursor, statement, *args):
+        if writing.is_set() and "FOR UPDATE OF receipts" in statement:
+            cancelling.set()
+
+    event.listen(Session, "before_commit", boundary)
+    event.listen(db.engine, "before_cursor_execute", locked)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            upload = pool.submit(client.put, path, content=b"complete")
+            assert writing.wait(5)
+            cancel = pool.submit(client.post, path + "/cancel")
+            saved = upload.result(10).json()
+            assert saved["status"] == "accepted"
+            assert cancel.result(10).json() == saved
+    finally:
+        event.remove(Session, "before_commit", boundary)
+        event.remove(db.engine, "before_cursor_execute", locked)
+    assert client.get("/batches/" + receipt["id"]).json()["files"] == [saved]
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"complete"]
+    assert len(client.get(f"/sources/{source}/jobs").json()) == 1
+
+
+def test_US38_write_failure(client, source, monkeypatch):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["disk.txt"]}).json()
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(storage, "save", fail)
+    row = client.put("/uploads/" + receipt["files"][0]["id"], content=b"bytes").json()
+    assert row["status"] == "rejected" and row["error"] and not row["job_id"]
+    assert client.get("/batches/" + receipt["id"]).json()["files"] == [row]
+    with db.Session() as session:
+        for table in (db.File, db.Version, db.Job, db.Unit):
+            assert session.scalar(select(func.count()).select_from(table)) == 0
+    assert not list(db.STORAGE.glob("*"))
