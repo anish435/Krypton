@@ -1,15 +1,17 @@
 """Search only the current published units. Legacy exact and semantic callers share this path."""
+import re
 from typing import Literal
 from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_
+from sqlalchemy.dialects.postgresql import distinct_on
 
 from . import semantic, service
-from .db import Source, Unit, Version
+from .db import File, Source, Unit, Version
 
-Mode = Literal["exact", "semantic"]
+Mode = Literal["exact", "semantic", "filename", "keywords", "proximity"]
 VIDEO = ("mp4", "mov")
 
 
@@ -21,12 +23,14 @@ class Options(BaseModel):
     source_id: UUID | None = None
     kind: str | None = None
     case_sensitive: bool | None = None
+    exclude: str | None = Field(None, min_length=1, max_length=500)
+    gap: int | None = Field(None, ge=0, le=100)
     offset: int = Field(0, ge=0)
     limit: int = Field(100, ge=1, le=500)
 
     def phrase(self):
         values = [v for v in (self.q, self.exact, self.semantic) if v is not None]
-        if not values and self.mode is None and self.case_sensitive is None:
+        if not values and self.mode is None and self.case_sensitive is None and self.gap is None and self.exclude is None:
             return None, None
         if len(values) != 1 or not values[0].strip():
             raise HTTPException(422, "Supply one nonblank phrase")
@@ -35,6 +39,10 @@ class Options(BaseModel):
         mode = self.mode or ("semantic" if self.semantic else "exact")
         if self.case_sensitive is not None and mode != "exact":
             raise HTTPException(422, "Case sensitivity applies to exact search")
+        if (mode == "proximity") != (self.gap is not None):
+            raise HTTPException(422, "Specify gap only for proximity search")
+        if self.exclude is not None and not self.exclude.strip():
+            raise HTTPException(422, "Enter a nonblank exclusion")
         return mode, values[0]
 
 
@@ -48,6 +56,41 @@ def literal(column, phrase, sensitive):
                and_(~transcript, column.contains(phrase, autoescape=True)))
 
 
+def words(text):
+    return re.findall(r"\w+(?:-\w+)*[+#]*", text.casefold())
+
+
+def nearby(text, terms, gap):
+    positions = {}
+    for index, token in enumerate(words(text)):
+        if token not in terms:
+            continue
+        other = terms[1] if token == terms[0] else terms[0]
+        if other in positions and index - positions[other] - 1 <= gap:
+            return True
+        positions[token] = index
+    return False
+
+
+def match_rows(session, query, options, mode, phrase):
+    """Evaluate passage-local predicates before applying offset and limit."""
+    terms = words(phrase)
+    if not terms or (mode == "proximity" and len(terms) != 2):
+        raise HTTPException(422, "Enter keywords or exactly two proximity terms")
+    rows = session.execute(query.order_by(Version.id, Unit.ordinal).execution_options(yield_per=128))
+    results = []
+    for row in rows:
+        content = row[-1].content
+        if mode == "keywords" and not set(terms).issubset(words(content)):
+            continue
+        if mode == "proximity" and not nearby(content, terms, options.gap):
+            continue
+        results.append({**service.passage(row), "match": mode})
+        if len(results) == options.offset + options.limit:
+            break
+    return results[options.offset:]
+
+
 def find(session, options):
     mode, phrase = options.phrase()
     query = service.published()
@@ -55,10 +98,19 @@ def find(session, options):
         query = query.where(Source.id == options.source_id)
     if options.kind:
         query = query.where(Version.kind == options.kind)
+    if options.exclude:
+        query = query.where(~Unit.content.icontains(options.exclude, autoescape=True))
+    if mode in ("keywords", "proximity"):
+        return match_rows(session, query, options, mode, phrase)
+    if mode == "filename":
+        query = query.where(File.name.icontains(phrase, autoescape=True))
+        first = query.with_only_columns(Version.id, Unit.ordinal, maintain_column_froms=True)
+        first = first.ext(distinct_on(Version.id)).order_by(Version.id, Unit.ordinal).subquery()
+        query = query.join(first, and_(first.c.id == Version.id, first.c.ordinal == Unit.ordinal))
     if mode == "semantic":
         return semantic.rank(session, query, phrase, options.offset, options.limit)
     if mode == "exact":
         query = query.where(literal(Unit.content, phrase, options.case_sensitive))
     rows = session.execute(query.order_by(Version.id, Unit.ordinal)
                            .offset(options.offset).limit(options.limit))
-    return [service.passage(row) for row in rows]
+    return [{**service.passage(row), "match": mode} if mode else service.passage(row) for row in rows]

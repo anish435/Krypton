@@ -42,3 +42,24 @@ def test_US58_literal(client, upload):
 ])
 def test_invalid_search(client, params):
     assert client.get("/units", params=params).status_code == 422
+
+
+def test_US56_US62_words(client, upload):
+    index(upload, {"one.txt": "flow with five other words between control",
+                   "two.txt": "flow\ncontrol", "three.txt": "packet, one two three loss",
+                   "four.txt": "packet one two three four loss", "five.txt": "packet\nloss",
+                   "six.txt": "packet packet loss", "seven.txt": "loss packet"})
+    assert [r["filename"] for r in hits(client, mode="keywords", q="flow control")] == ["one.txt"]
+    assert {r["filename"] for r in hits(client, mode="proximity", q="packet loss", gap=3)} == {
+        "three.txt", "six.txt", "seven.txt"
+    }
+    assert [r["filename"] for r in hits(client, mode="proximity", q="packet packet", gap=0)] == ["six.txt"]
+    for query in ("packet", "packet loss rate", "!!!"):
+        assert client.get("/units", params={"mode": "proximity", "q": query, "gap": 3}).status_code == 422
+
+
+def test_US59_filename(client, upload):
+    index(upload, {"lab-seven.txt": "unrelated notes\nother passage"})
+    hit, = hits(client, mode="filename", q="lab-seven")
+    assert hit["filename"] == "lab-seven.txt" and hit["match"] == "filename"
+    assert not hits(client, exact="lab-seven")

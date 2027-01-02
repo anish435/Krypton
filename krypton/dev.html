@@ -33,8 +33,13 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
 <button type="button" id="upload-shortcut">Upload</button>
-<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="semantic">Semantic</option></select>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="semantic">Semantic</option></select>
 <label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
+<label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
+<details><summary>Search options</summary>
+<label>Exclude <input id="exclude-term" maxlength="500"></label>
+<button type="button" id="clear-term">Clear exclusion</button>
+</details>
 </form>
 <output id="search-status" role="status"></output>
 <button id="retry-search" hidden>Retry</button>
@@ -191,7 +196,7 @@ el("saved").hidden = !localStorage.getItem(savedKey);
 el("saved").onclick = handle(() => openResult(JSON.parse(localStorage.getItem(savedKey))));
 function showPassage(hit) {
   const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
-  const item = row("results", label);
+  const item = row("results", hit.match === "filename" ? label + " · Filename match" : label);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
   item.dataset.unit = hit.unit_id;
@@ -217,7 +222,10 @@ async function search() {
   status.classList.remove("error");
   status.textContent = "Searching…";
   el("retry-search").hidden = true;
-  const params = new URLSearchParams({[el("mode").value]: phrase, offset, limit: pageSize + 1});
+  const mode = el("mode").value;
+  const params = new URLSearchParams({mode, q: phrase, offset, limit: pageSize + 1});
+  if (el("exclude-term").value.trim()) params.set("exclude", el("exclude-term").value.trim());
+  if (mode === "proximity") params.set("gap", el("gap").value);
   if (el("mode").value === "exact" && el("case").value) {
     params.set("case_sensitive", el("case").value);
   }
@@ -256,7 +264,12 @@ function resetResults() {
   el("search-status").textContent = "";
   el("more").hidden = el("retry-search").hidden = true;
 }
-el("case").onchange = el("mode").onchange = () => {
+el("clear-term").onclick = () => {
+  el("exclude-term").value = "";
+  el("search").requestSubmit();
+};
+el("gap").onchange = el("case").onchange = el("mode").onchange = () => {
+  el("gap-control").hidden = el("mode").value !== "proximity";
   el("case-control").hidden = el("mode").value !== "exact";
   resetResults();
   if (el("query").value.trim()) el("search").requestSubmit();

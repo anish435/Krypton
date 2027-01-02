@@ -332,3 +332,27 @@ def test_US14_heading(address, page):
         expect(viewer).to_contain_text("labs.docx · Second · Course A")
         expect(viewer.locator("mark")).to_have_text("token rotation")
         assert api.get("/units?exact=token%20rotation").json()[0]["location"]["heading_path"] == ["Second"]
+
+
+def test_US57_US59_search_controls(address, page):
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        for name, body in [("code.txt", b"Python code"), ("animal.txt", b"Python snake"),
+                           ("lab-seven.txt", b"unrelated notes")]:
+            api.put(f"/sources/{owner}/files", params={"name": name}, content=body).raise_for_status()
+            worker.process(*worker.claim())
+        login(page, address)
+        page.locator("summary").click()
+        page.fill("#exclude-term", "snake")
+        search(page, "Python")
+        rows = page.locator("#results li")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("Python code")
+        page.click("#clear-term")
+        expect(rows).to_have_count(2)
+        expect(page.locator("#query")).to_have_value("Python")
+        search(page, "lab-seven")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        page.select_option("#mode", "filename")
+        expect(rows).to_have_count(1)
+        expect(rows).to_contain_text("lab-seven.txt · Course A · Filename match")
