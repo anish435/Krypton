@@ -203,3 +203,61 @@ def test_US63_unreadable(client, tmp_path, monkeypatch):
     with db.Session() as session:
         assert session.query(db.File).count() == session.query(db.Job).count() == 0
     assert client.post("/units/reference", content=b"x", headers={"Authorization": "Bearer bad"}).status_code == 401
+
+
+def test_US19_merge(client, upload, pdf):
+    upload("pages.pdf", pdf([""] * 6 + ["red bicycle", "red bicycle"]))
+    worker.process(*worker.claim())
+    data = [client.get("/units?mode=hybrid&q=red%20bicycle").json() for _ in range(3)]
+    rows = data[0]["hits"]
+    assert {r["location"]["page"] for r in rows} == {7, 8}
+    assert len(rows) == 2 and len({r["unit_id"] for r in rows}) == 2
+    assert len({r["version_id"] for r in rows}) == 1
+    assert all(set(r["evidence"]) == {"exact", "semantic", "fuzzy"} for r in rows)
+    expected = sorted(r["unit_id"] for r in rows)
+    assert all([r["unit_id"] for r in result["hits"]] == expected for result in data)
+    assert [r["score"] for r in rows] == pytest.approx([2.4 / 61, 2.4 / 61])
+
+
+def test_US19_ties(client, upload, monkeypatch):
+    monkeypatch.setenv("KRYPTON_CLIP", "")
+    index(upload, {"first.txt": "red bicycle\nred bicycle"})
+    params = {"mode": "hybrid", "q": "red bicycle"}
+    result = client.get("/units", params=params).json()
+    assert all(client.get("/units", params=params).json() == result for _ in range(2))
+    assert result["notices"] == ["Visual search unavailable"]
+    assert len(result["hits"]) == 2
+    assert result["hits"][0]["score"] == result["hits"][1]["score"]
+    for offset, row in enumerate(result["hits"]):
+        part = client.get("/units", params={**params, "offset": offset, "limit": 1}).json()
+        assert part["hits"] == [row]
+
+
+def test_US65_context(client, upload, monkeypatch):
+    from krypton import ranking
+    from threading import Event
+
+    index(upload, {"lighting.txt": "The light switch controls lamps in a room.",
+                   "network.txt": "Switch hardware forwards Ethernet frames between network ports."})
+    params = {"mode": "hybrid", "q": "switch forwarding frames", "kind": "txt"}
+    original = client.get("/units", params=params).json()
+    assert {h["filename"] for h in original["hits"]} == {"network.txt", "lighting.txt"}
+    result = client.get("/units", params={**params, "contextual": True}).json()
+    assert [h["filename"] for h in result["hits"]] == ["network.txt", "lighting.txt"]
+    assert result["hits"][0]["score"] != original["hits"][0]["score"]
+    waiting, release = Event(), Event()
+    original_context = ranking.contextual
+
+    def slow(*args):
+        waiting.set()
+        assert release.wait(5)
+        return original_context(*args)
+
+    monkeypatch.setattr(ranking, "contextual", slow)
+    try:
+        fallback = client.get("/units", params={**params, "contextual": True}).json()
+        assert waiting.is_set()
+        assert fallback["hits"] == original["hits"]
+        assert "Original ranking retained" in fallback["notices"][0]
+    finally:
+        release.set()

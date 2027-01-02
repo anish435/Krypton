@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
 
-from . import db, semantic, service, visual
+from . import db, ranking, semantic, service, visual
 from .db import File, GlossaryEntry, Source, Unit, Version
 
-Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy", "speech", "image_text", "visual"]
+Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy", "speech", "image_text", "visual", "hybrid"]
 IMAGES = ("png", "jpg", "jpeg")
 VIDEO = ("mp4", "mov")
 
@@ -25,6 +25,7 @@ class Options(BaseModel):
     kind: str | None = None
     case_sensitive: bool | None = None
     glossary: bool = False
+    contextual: bool = False
     exclude: str | None = Field(None, min_length=1, max_length=500)
     gap: int | None = Field(None, ge=0, le=100)
     offset: int = Field(0, ge=0)
@@ -32,7 +33,7 @@ class Options(BaseModel):
 
     def phrase(self):
         values = [v for v in (self.q, self.exact, self.semantic) if v is not None]
-        if not values and self.mode is None and self.case_sensitive is None and self.gap is None and self.exclude is None and not self.glossary:
+        if not values and self.mode is None and self.case_sensitive is None and self.gap is None and self.exclude is None and not self.glossary and not self.contextual:
             return None, None
         if len(values) != 1 or not values[0].strip():
             raise HTTPException(422, "Supply one nonblank phrase")
@@ -41,6 +42,8 @@ class Options(BaseModel):
         mode = self.mode or ("semantic" if self.semantic else "exact")
         if self.case_sensitive is not None and mode != "exact":
             raise HTTPException(422, "Case sensitivity applies to exact search")
+        if self.contextual and mode != "hybrid":
+            raise HTTPException(422, "Contextual ranking requires hybrid search")
         if self.glossary and mode != "exact":
             raise HTTPException(422, "Glossary requires exact search")
         if (mode == "proximity") != (self.gap is not None):
@@ -141,6 +144,42 @@ def ranked(session, query, scores, options, mode):
     return [{**current[key], "score": scores[key], "match": mode} for key in ids if key in current]
 
 
+def hybrid(session, query, options, phrase):
+    text = query.where(~Version.kind.in_(IMAGES))
+    exact = text.where(literal(Unit.content, phrase, None))
+    methods = {"exact": {key: 1.0 for key in session.scalars(
+        exact.with_only_columns(Unit.id, maintain_column_froms=True)
+    )}}
+    candidates = text.with_only_columns(Unit.id, Unit.content, maintain_column_froms=True)
+    methods["fuzzy"] = fuzzy_scores(session.execute(candidates), phrase) if words(phrase) else {}
+    notices = []
+    try:
+        methods["semantic"] = {key: score for score, key in semantic.scores_for(session, text, phrase)}
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        notices.append("Semantic search unavailable")
+    if options.kind is None or options.kind in IMAGES + VIDEO:
+        frames = query.where(Unit.artifact.is_not(None)).with_only_columns(Unit, maintain_column_froms=True)
+        try:
+            methods["visual"] = visual.scores(session.scalars(frames), phrase=phrase)
+        except HTTPException as exc:
+            if exc.status_code != 503:
+                raise
+            notices.append("Visual search unavailable")
+    scores, evidence = ranking.combine(methods)
+    if options.contextual and scores:
+        units = session.scalars(query.where(Unit.id.in_(scores), ~Version.kind.in_(IMAGES))
+                                .with_only_columns(Unit, maintain_column_froms=True))
+        scores, warning = ranking.rerank(phrase, [u for u in units if u.content], scores)
+        if warning:
+            notices.append(warning)
+    results = ranked(session, query, scores, options, "hybrid")
+    for hit in results:
+        hit["evidence"] = evidence[hit["unit_id"]]
+    return {"hits": results, "notices": notices}
+
+
 def find(session, options):
     mode, phrase = options.phrase()
     query = service.published()
@@ -150,6 +189,8 @@ def find(session, options):
         query = query.where(Version.kind == options.kind)
     if options.exclude:
         query = query.where(~Unit.content.icontains(options.exclude, autoescape=True))
+    if mode == "hybrid":
+        return hybrid(session, query, options, phrase)
     if mode == "visual":
         query = query.where(Unit.artifact.is_not(None))
         rows = session.scalars(query.with_only_columns(Unit, maintain_column_froms=True))

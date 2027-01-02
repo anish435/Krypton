@@ -33,11 +33,12 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
 <button type="button" id="upload-shortcut">Upload</button>
-<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="visual">Visual</option><option value="reference">Reference image</option><option value="speech">Speech</option><option value="image_text">Image labels</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="hybrid">Combined</option><option value="visual">Visual</option><option value="reference">Reference image</option><option value="speech">Speech</option><option value="image_text">Image labels</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
 <input type="file" id="reference" aria-label="Reference image" accept="image/png,image/jpeg" hidden>
 <label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
 <label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
 <details><summary>Search options</summary>
+<label id="context-option" hidden><input type="checkbox" id="contextual"> Rank in context</label>
 <label id="glossary-option"><input type="checkbox" id="glossary"> Use course glossary</label>
 <label>Exclude <input id="exclude-term" maxlength="500"></label>
 <button type="button" id="clear-term">Clear exclusion</button>
@@ -220,6 +221,7 @@ function showPassage(hit) {
   if (hit.match === "image_text") item.append(" · Image label");
   if (hit.match === "visual" || hit.match === "reference") item.append(" · Visual match");
   if (hit.match === "speech") item.append(" · Speech");
+  if (hit.evidence) item.append(" · " + hit.evidence.join(", "));
   if (hit.expansion) item.append(" · Glossary match: " + hit.expansion);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
@@ -250,22 +252,25 @@ async function search() {
   const params = new URLSearchParams({mode, q: phrase, offset, limit: pageSize + 1});
   if (el("exclude-term").value.trim()) params.set("exclude", el("exclude-term").value.trim());
   if (mode === "exact" && el("glossary").checked) params.set("glossary", "true");
+  if (mode === "hybrid" && el("contextual").checked) params.set("contextual", "true");
   if (mode === "proximity") params.set("gap", el("gap").value);
   if (el("mode").value === "exact" && el("case").value) {
     params.set("case_sensitive", el("case").value);
   }
   try {
-    const hits = mode === "reference"
+    const response = mode === "reference"
       ? await api("/units/reference?" + new URLSearchParams({offset, limit: pageSize + 1}),
                   "POST", el("reference").files[0], request.signal)
       : await api("/units?" + params, "GET", undefined, request.signal);
     if (request.signal.aborted) return;
+    const hits = response.hits || response;
     hits.slice(0, pageSize).forEach(showPassage);
     more.hidden = hits.length <= pageSize;
     const count = results.childElementCount;
     status.textContent = count
       ? count + (count === 1 ? " passage" : " passages") + " for “" + phrase + "”"
       : "No matching passages for “" + phrase + "”.";
+    if (response.notices?.length) status.textContent += " · " + response.notices.join(" · ");
   } catch (error) {
     if (request.signal.aborted) return;
     status.classList.add("error");
@@ -302,7 +307,7 @@ el("use-exact").onclick = () => {
   el("mode").value = "exact";
   el("mode").onchange();
 };
-el("glossary").onchange = () => el("search").requestSubmit();
+el("contextual").onchange = el("glossary").onchange = () => el("search").requestSubmit();
 el("clear-term").onclick = () => {
   el("exclude-term").value = "";
   el("search").requestSubmit();
@@ -312,6 +317,7 @@ el("gap").onchange = el("case").onchange = el("mode").onchange = () => {
   el("query").hidden = reference;
   el("query").required = !reference;
   el("reference").hidden = !reference;
+  el("context-option").hidden = el("mode").value !== "hybrid";
   el("glossary-option").hidden = el("mode").value !== "exact";
   el("gap-control").hidden = el("mode").value !== "proximity";
   el("case-control").hidden = el("mode").value !== "exact";

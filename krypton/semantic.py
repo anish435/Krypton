@@ -38,7 +38,7 @@ def embed(texts, tokenizer, model):
     return vectors / np.maximum(lengths, 1e-12)
 
 
-def rank(session, query, phrase, offset, limit):
+def encoder():
     configured = db.setting("KRYPTON_EMBEDDINGS")
     if not configured:
         raise HTTPException(503, "Semantic search unavailable. Choose Exact and retry.")
@@ -46,10 +46,14 @@ def rank(session, query, phrase, offset, limit):
     try:
         with _model_lock:
             tokenizer, model = load_model(directory)
-        target = embed([phrase], tokenizer, model)[0]
+        return tokenizer, model
     except Exception as exc:
         raise HTTPException(503, "Semantic search unavailable. Choose Exact and retry.") from exc
 
+
+def scores_for(session, query, phrase):
+    tokenizer, model = encoder()
+    target = embed([phrase], tokenizer, model)[0]
     candidates = query.with_only_columns(Unit.id, Unit.content, maintain_column_froms=True)
     candidates = candidates.where(Unit.content != "").execution_options(yield_per=128)
     scores = []
@@ -59,6 +63,11 @@ def rank(session, query, phrase, offset, limit):
             if score >= 0.20:
                 scores.append((float(score), row.id))
 
+    return scores
+
+
+def rank(session, query, phrase, offset, limit):
+    scores = scores_for(session, query, phrase)
     scores.sort(reverse=True)
     page = scores[offset:offset + limit]
     # Re-evaluate visibility under READ COMMITTED after potentially slow inference.
