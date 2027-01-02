@@ -335,4 +335,24 @@ def backfill_ocr(unit_id: UUID, version_id: UUID):
         return service.passage(row)
 
 
+@router.post("/units/reference", dependencies=[Depends(no_store)])
+async def reference(request: Request, source_id: UUID | None = None,
+                    offset: int = Query(0, ge=0), limit: int = Query(5, ge=1, le=500)):
+    data = await receive(request)
+    return await run_in_threadpool(search.reference, data, source_id, offset, limit)
+
+
+@router.get("/units/{unit_id}/original", dependencies=[Depends(no_store)])
+def original_image(unit_id: UUID, version_id: UUID):
+    with db.Session() as session:
+        row = session.execute(service.published().where(
+            Unit.id == unit_id, Version.id == version_id, Version.kind.in_(search.IMAGES)
+        )).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        media = "image/png" if row[2].kind == "png" else "image/jpeg"
+        return Response(storage.read(row[2]), media_type=media,
+                        headers={"Cache-Control": "private, no-store"})
+
+
 app.include_router(router)

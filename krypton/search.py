@@ -8,10 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
 
-from . import db, semantic, service
+from . import db, semantic, service, visual
 from .db import File, GlossaryEntry, Source, Unit, Version
 
-Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy", "speech", "image_text"]
+Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy", "speech", "image_text", "visual"]
 IMAGES = ("png", "jpg", "jpeg")
 VIDEO = ("mp4", "mov")
 
@@ -150,6 +150,10 @@ def find(session, options):
         query = query.where(Version.kind == options.kind)
     if options.exclude:
         query = query.where(~Unit.content.icontains(options.exclude, autoescape=True))
+    if mode == "visual":
+        query = query.where(Unit.artifact.is_not(None))
+        rows = session.scalars(query.with_only_columns(Unit, maintain_column_froms=True))
+        return ranked(session, query, visual.scores(rows, phrase=phrase), options, mode)
     if mode in ("speech", "image_text"):
         types = VIDEO if mode == "speech" else IMAGES
         query = query.where(Version.kind.in_(types), Unit.content.icontains(phrase, autoescape=True))
@@ -195,3 +199,14 @@ def find(session, options):
             hit.update(match="glossary", expansion=term)
         results.append(hit)
     return results
+
+
+def reference(data, source_id, offset, limit):
+    pixels = visual.pixels(data)
+    options = Options(source_id=source_id, offset=offset, limit=limit)
+    query = service.published().where(Version.kind.in_(IMAGES), Unit.artifact.is_not(None))
+    if source_id:
+        query = query.where(Source.id == source_id)
+    with db.Session() as session:
+        rows = session.scalars(query.with_only_columns(Unit, maintain_column_froms=True))
+        return ranked(session, query, visual.scores(rows, reference=pixels), options, "reference")

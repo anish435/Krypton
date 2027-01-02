@@ -185,3 +185,21 @@ def test_US64_speech(client, upload, tmp_path):
     match, = hits(client, mode="speech", q="default gateway")
     assert match["filename"] == "speech.mp4" and match["location"]["start"] <= 2 < match["location"]["end"]
     assert match["match"] == "speech" and not hits(client, mode="speech", q="default gateway", kind="txt")
+
+
+def test_US63_unreadable(client, tmp_path, monkeypatch):
+    from io import BytesIO
+    from PIL import Image
+    from krypton import db
+
+    monkeypatch.setenv("KRYPTON_CLIP", "")
+    bad = client.post("/units/reference", content=b"broken")
+    assert bad.status_code == 422 and "Unreadable" in bad.json()["detail"]
+    image = BytesIO()
+    Image.new("RGB", (64, 64), "red").save(image, "PNG")
+    assert client.post("/units/reference", content=image.getvalue()).status_code == 503
+    assert client.get("/units?mode=visual&q=red").status_code == 503
+    assert not list(db.STORAGE.glob("*"))
+    with db.Session() as session:
+        assert session.query(db.File).count() == session.query(db.Job).count() == 0
+    assert client.post("/units/reference", content=b"x", headers={"Authorization": "Bearer bad"}).status_code == 401

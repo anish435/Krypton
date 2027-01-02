@@ -372,3 +372,33 @@ def test_US10_switch(address, page, tmp_path, monkeypatch, pdf):
         expect(page.locator("#query")).to_have_value("sliding window")
         expect(page.locator("#results li")).to_have_count(1)
         expect(page.locator("#results")).to_contain_text("final2.pdf")
+
+
+def test_US16_preview(address, page):
+    from PIL import Image
+    from io import BytesIO
+    from uuid import uuid4
+
+    image = BytesIO()
+    Image.new("RGB", (900, 600), "red").save(image, "JPEG")
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course B"}).json()["id"]
+        for name, data in [("008.jpg", image.getvalue()), ("bad.jpg", b"\xff\xd8\xffbad")]:
+            result = api.put(f"/sources/{owner}/files", params={"name": name}, content=data).json()
+            process_one()
+        assert api.get("/jobs/" + result["job_id"]).json()["state"] == "failed"
+        hit, = api.get("/units").json()
+        url = f"/units/{hit['unit_id']}/original?version_id={hit['version_id']}"
+        assert api.get(url).content == image.getvalue()
+        assert api.get(url, headers={"Authorization": "Bearer wrong"}).status_code == 401
+        assert api.get(url.split("?")[0], params={"version_id": str(uuid4())}).status_code == 404
+        login(page, address)
+        page.select_option("#mode", "filename")
+        search(page, "008.jpg")
+        page.get_by_role("button", name="Open", exact=True).click()
+        viewer = page.locator("#viewer")
+        expect(viewer).to_contain_text("008.jpg · Course B")
+        expect(viewer.locator("img")).to_have_count(2)
+        assert viewer.locator("img").evaluate_all(
+            "async imgs => Promise.all(imgs.map(async i => {await i.decode(); return i.naturalWidth}))"
+        ) == [768, 900]
