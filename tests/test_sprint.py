@@ -220,6 +220,10 @@ def test_search_passages_and_states(live, upload, pdf):
         ))
         query.press("Enter")
         expect(status).to_have_text("Search failed. Service unavailable")
+        expect(page.locator("#retry-search")).to_be_visible()
+        page.unroute("**/units?*")
+        page.click("#retry-search")
+        expect(status).to_contain_text("No matching passages")
         browser.close()
 
 

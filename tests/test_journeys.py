@@ -272,3 +272,38 @@ def test_US02_progress(address, page, pdf):
         expect(page.locator("#results")).to_contain_text("quartz.pdf")
         hit, = api.get("/units?exact=quartz-428").json()
         assert hit["content"] == "quartz-428" and hit["version_id"] == queued["version_id"]
+
+
+def test_US08_exact_restart(address, page, pdf):
+    with server(address) as api:
+        a, b = [api.post("/sources", json={"name": name}).json()["id"]
+                for name in ("Course A", "Course B")]
+        data = pdf(["sliding window"])
+        original = api.put(f"/sources/{a}/files?name=final2.pdf", content=data).json()
+        for owner, text in ((a, b"protocol sliding window"), (b, b"protocol other")):
+            api.put(f"/sources/{owner}/files?name=notes.txt", content=text).raise_for_status()
+        api.put(f"/sources/{a}/files?name=sliding-window.txt", content=b"attendance").raise_for_status()
+        for _ in range(4):
+            worker.process(*worker.claim())
+    with server(address) as api:
+        login(page, address)
+        page.set_input_files("#files", {"name": "duplicate.pdf", "mimeType": "application/pdf",
+                                        "buffer": data})
+        page.click("#submit")
+        expect(page.locator("#receipt")).to_contain_text("duplicate.pdf · duplicate")
+        expect(page.locator("#receipt")).to_contain_text(original["job_id"])
+        search(page, "sliding window")
+        results = page.locator("#results li")
+        expect(results).to_have_count(2)
+        for name in ("final2.pdf", "notes.txt"):
+            expect(results.filter(has_text=name)).to_contain_text("sliding window")
+        assert len(api.get("/units?exact=sliding%20window&kind=pdf").json()) == 1
+        search(page, "protocol")
+        expect(results).to_have_count(2)
+        for name in ("Course A", "Course B"):
+            expect(results.filter(has_text=name)).to_contain_text("notes.txt")
+        assert len({r["file_id"] for r in api.get("/units?exact=protocol").json()}) == 2
+        search(page, "nonexistent-term-771")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        expect(page.locator("#query")).to_have_value("nonexistent-term-771")
+        assert len(list(db.STORAGE.iterdir())) == 4
