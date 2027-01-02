@@ -39,3 +39,7 @@ The [scenario matrix and verification report](e1.md) supersede earlier E1 counts
 The [E2 report](e2.md) records 35 passing scenarios, 29 passing criteria and 11 verified stories. The 120-operation queue model and 120 race repetitions passed. Exact transcript search now tolerates sentence capitalization. Late cancellation returns the terminal job state with a message. A worker interrupted after four checkpoints resumed at the fifth interval.
 
 Visual search and the full PDF viewer remain open prerequisites. The team still needs review, CI, shared-build verification and OpenProject evidence.
+
+## E3 verification
+
+The [E3 report](e3.md) records 33 passing scenarios, 28 passing criteria and seven stories with verified prerequisites. The local search paths cover literal and fuzzy text, source-specific glossaries, semantic retrieval, OCR and speech. Hybrid rankings preserve distinct units and report unavailable methods. The image and reference search adapters still need the local CLIP models and labelled retrieval checks. E4 and E5 dependencies and team sign-off remain open.

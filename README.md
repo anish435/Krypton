@@ -100,11 +100,13 @@ See [architecture](docs/architecture.md), [traceability](docs/traceability.md) a
 
 With the API and worker running, open http://127.0.0.1:8000 and enter the local token. Create a source, preview files, remove unwanted items, then upload. The batch ID reopens the receipt. Refresh jobs to see current states and use the queued or failed job controls. The browser test needs installed Google Chrome and Playwright from the pinned requirements.
 
-Use **Search indexed content** to find an exact phrase across all ready sources. Document matching is case-sensitive. Video transcripts ignore case because speech recognition supplies sentence capitalization. Results show the passage, filename, source and available location. Use **Load more** for additional matches. **Semantic** searches indexed text with the configured local model. **Save** keeps one result reference in the browser. **Open saved result** retrieves its current passage or indicates that the source or version is missing.
+Use **Search indexed content** to find an exact phrase across all ready sources. Choose a mode for keywords, nearby terms, filenames, fuzzy search, image labels, speech, semantic or combined retrieval. Document matching is case-sensitive. Video transcripts ignore case because speech recognition supplies sentence capitalization. Results show the passage, filename, source and available location. Use **Load more** for additional matches. **Semantic** searches indexed text with the configured local model. **Save** keeps one result reference in the browser. **Open saved result** retrieves its current passage or indicates that the source or version is missing.
 
 Use `GET /units?semantic=sliding%20window` or `GET /units?exact=sliding%20window`. Supply one nonblank phrase, up to 500 characters. Both modes support optional `source_id`, `kind`, `offset` and `limit`. Omitting both phrases lists ready units. An unavailable model returns 503 for semantic queries. The client can switch to Exact with the same text.
 
 The upload cap defaults to 10 MiB per file and passages default to 100 words. Set KRYPTON_LIMIT_BYTES and KRYPTON_CHUNK_WORDS in the environment of both processes to change them. Batch transfers are bounded in memory and use separate requests. A cancelled transfer cannot create a job. Use PUT /jobs/{id}/replacement with raw bytes for an unlocked replacement. A cancellation after completion returns the final job state with `message` set to `Job already finished`.
+
+For explicit modes use `GET /units?mode=keywords&q=flow%20control`. The [E3 report](docs/e3.md) lists the options, score rules, prerequisites and examples. Apply migration 005 for source-specific glossaries. Visual and reference search require a local CLIP snapshot configured via KRYPTON_CLIP. Combined results include notices when a model is unavailable.
 
 ## Local folder connector
 
@@ -129,6 +131,6 @@ Videos use ten-second intervals with a representative frame at each midpoint. A 
 
 ## Limits and integration status
 
-The local interface uses a single workspace and bearer token. It is intended for a trusted loopback environment. The team must integrate account authorization, the production frontend, production ranking, semantic and visual retrieval, and shared worker orchestration. The [E2 verification report](docs/e2.md) records the local checks and open dependencies. Thumbnail frames are inputs for the visual engine. They do not provide semantic search or scene-cut detection.
+The local interface uses a single workspace and bearer token. It is intended for a trusted loopback environment. The team must integrate account authorization, the production frontend, production ranking, semantic and visual retrieval, and shared worker orchestration. The [E2 verification report](docs/e2.md) records the local checks and open dependencies. Video frames are available to the optional visual search adapter. Standalone images also support printed-label search. The local visual model still requires verification.
 
 The default 10 MiB upload cap also applies to monitored files. Large videos may need a higher configured cap or multiple attempts. Speech is English-only and words across interval boundaries can be missed. DOCX extraction covers body paragraphs, not tables or headers. The connector assumes a trusted local root and excludes links. The system retains old snapshots and derived files on disk. Storage reclamation and production access control remain pending.
