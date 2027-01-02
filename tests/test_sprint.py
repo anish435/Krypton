@@ -48,7 +48,7 @@ def test_US33_US34_labels(client, upload):
 def test_US35_US36_preview(live, client, source, tmp_path, pdf):
     doc = tmp_path / "notes.pdf"
     note = tmp_path / "notes.txt"
-    doc.write_bytes(pdf(["slide"]).ljust(2000000, b" "))
+    doc.write_bytes(sized_pdf(pdf, 2_000_000))
     note.write_bytes(b"notes".ljust(3000000, b" "))
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
@@ -59,12 +59,13 @@ def test_US35_US36_preview(live, client, source, tmp_path, pdf):
         page.set_input_files("#files", [doc, note])
         expect(page.locator("#total")).to_have_text("5000000 bytes total")
         expect(page.locator("#preview")).to_contain_text("notes.pdf")
+        expect(page.locator("#preview")).to_contain_text("notes.txt")
         assert client.get(f"/sources/{source}/jobs").json() == []
         page.locator("#preview button").first.click()
         page.click("#submit")
         expect(page.locator("#receipt")).to_contain_text("notes.txt · accepted")
-        assert len(client.get(f"/sources/{source}/jobs").json()) == 1
-        doc.write_bytes(pdf(["large"]).ljust(11 * 1024**2, b" "))
+        assert [item["name"] for item in client.get(f"/sources/{source}/jobs").json()] == ["notes.txt"]
+        doc.write_bytes(sized_pdf(pdf, 11 * 1024**2))
         page.set_input_files("#files", doc)
         expect(page.locator("#preview")).to_contain_text("notes.pdf")
         expect(page.locator("#submit")).to_be_disabled()
@@ -72,10 +73,22 @@ def test_US35_US36_preview(live, client, source, tmp_path, pdf):
         browser.close()
 
 
+def sized_pdf(pdf, size):
+    # Preserve xref offsets and the end marker at the physical end of the file.
+    data = pdf(["boundary"])
+    pos = data.rindex(b"startxref")
+    return data[:pos].ljust(size - len(data[pos:]), b" ") + data[pos:]
+
+
 def test_US36_limit(client, source, upload, pdf):
-    data = pdf(["boundary"]).ljust(db.LIMIT, b" ")
+    assert db.LIMIT == 10 * 1024**2
+    data = sized_pdf(pdf, db.LIMIT)
     assert upload("boundary.pdf", data)["job_id"]
-    result = client.put(f"/sources/{source}/files?name=large.pdf", content=data + b" ")
+    assert worker.run_once()
+    assert client.get("/units?exact=boundary").json()[0]["location"]["page"] == 1
+    path = f"/sources/{source}/files?name=large.pdf"
+    assert client.put(path, content=data + b" ").status_code == 413
+    result = client.put(path, content=sized_pdf(pdf, 11 * 1024**2))
     assert result.status_code == 413
 
 
@@ -84,8 +97,13 @@ def test_US37_receipts(client, source):
     batch = client.post(path, json={"names": ["a.txt", "b.txt", "c.txt", "bad.exe"]}).json()
     for entry in batch["files"]:
         client.put("/uploads/" + entry["id"], content=entry["name"].encode())
-    client.post(path, json={"names": ["other.txt"]})
+    first = client.get("/batches/" + batch["id"]).json()
+    other = client.post(path, json={"names": ["other.txt"]}).json()
+    assert client.put("/uploads/" + other["files"][0]["id"], content=b"other").json()["job_id"]
+    assert client.get("/batches/" + batch["id"]).json() == first
     receipt = client.get("/batches/" + batch["id"]).json()["files"]
+    assert {r["name"] for r in receipt} == {"a.txt", "b.txt", "c.txt", "bad.exe"}
+    assert sorted(r["status"] for r in receipt) == ["accepted"] * 3 + ["rejected"]
     assert len(receipt) == 4
     assert sum(bool(r["job_id"]) for r in receipt) == 3
     assert [r["name"] for r in receipt if r["error"]] == ["bad.exe"]
