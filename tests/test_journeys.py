@@ -356,3 +356,19 @@ def test_US57_US59_search_controls(address, page):
         page.select_option("#mode", "filename")
         expect(rows).to_have_count(1)
         expect(rows).to_contain_text("lab-seven.txt · Course A · Filename match")
+
+
+def test_US10_switch(address, page, tmp_path, monkeypatch, pdf):
+    monkeypatch.setenv("KRYPTON_EMBEDDINGS", str(tmp_path))
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        api.put(f"/sources/{owner}/files?name=final2.pdf", content=pdf(["sliding window"])).raise_for_status()
+        process_one()
+        login(page, address)
+        page.select_option("#mode", "semantic")
+        search(page, "sliding window")
+        expect(page.locator("#search-status")).to_contain_text("Semantic search unavailable")
+        page.click("#use-exact")
+        expect(page.locator("#query")).to_have_value("sliding window")
+        expect(page.locator("#results li")).to_have_count(1)
+        expect(page.locator("#results")).to_contain_text("final2.pdf")

@@ -37,12 +37,14 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
 <label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
 <details><summary>Search options</summary>
+<label id="glossary-option"><input type="checkbox" id="glossary"> Use course glossary</label>
 <label>Exclude <input id="exclude-term" maxlength="500"></label>
 <button type="button" id="clear-term">Clear exclusion</button>
 </details>
 </form>
 <output id="search-status" role="status"></output>
 <button id="retry-search" hidden>Retry</button>
+<button id="use-exact" hidden>Search exact phrase</button>
 <button id="saved" hidden>Open saved result</button>
 <div id="viewer" role="status"></div>
 <ol id="results"></ol>
@@ -197,6 +199,7 @@ el("saved").onclick = handle(() => openResult(JSON.parse(localStorage.getItem(sa
 function showPassage(hit) {
   const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
   const item = row("results", hit.match === "filename" ? label + " · Filename match" : label);
+  if (hit.expansion) item.append(" · Glossary match: " + hit.expansion);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
   item.dataset.unit = hit.unit_id;
@@ -221,10 +224,11 @@ async function search() {
   more.hidden = true;
   status.classList.remove("error");
   status.textContent = "Searching…";
-  el("retry-search").hidden = true;
+  el("retry-search").hidden = el("use-exact").hidden = true;
   const mode = el("mode").value;
   const params = new URLSearchParams({mode, q: phrase, offset, limit: pageSize + 1});
   if (el("exclude-term").value.trim()) params.set("exclude", el("exclude-term").value.trim());
+  if (mode === "exact" && el("glossary").checked) params.set("glossary", "true");
   if (mode === "proximity") params.set("gap", el("gap").value);
   if (el("mode").value === "exact" && el("case").value) {
     params.set("case_sensitive", el("case").value);
@@ -243,6 +247,7 @@ async function search() {
     status.classList.add("error");
     status.textContent = "Search failed. " + (error.message || "Check the connection and try again.");
     el("retry-search").hidden = false;
+    el("use-exact").hidden = !(error.status === 503 && mode === "semantic");
   }
 }
 
@@ -264,11 +269,17 @@ function resetResults() {
   el("search-status").textContent = "";
   el("more").hidden = el("retry-search").hidden = true;
 }
+el("use-exact").onclick = () => {
+  el("mode").value = "exact";
+  el("mode").onchange();
+};
+el("glossary").onchange = () => el("search").requestSubmit();
 el("clear-term").onclick = () => {
   el("exclude-term").value = "";
   el("search").requestSubmit();
 };
 el("gap").onchange = el("case").onchange = el("mode").onchange = () => {
+  el("glossary-option").hidden = el("mode").value !== "exact";
   el("gap-control").hidden = el("mode").value !== "proximity";
   el("case-control").hidden = el("mode").value !== "exact";
   resetResults();

@@ -5,11 +5,11 @@ from uuid import UUID
 
 from fastapi import HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_
+from sqlalchemy import and_, or_, select
 from sqlalchemy.dialects.postgresql import distinct_on
 
-from . import semantic, service
-from .db import File, Source, Unit, Version
+from . import db, semantic, service
+from .db import File, GlossaryEntry, Source, Unit, Version
 
 Mode = Literal["exact", "semantic", "filename", "keywords", "proximity"]
 VIDEO = ("mp4", "mov")
@@ -23,6 +23,7 @@ class Options(BaseModel):
     source_id: UUID | None = None
     kind: str | None = None
     case_sensitive: bool | None = None
+    glossary: bool = False
     exclude: str | None = Field(None, min_length=1, max_length=500)
     gap: int | None = Field(None, ge=0, le=100)
     offset: int = Field(0, ge=0)
@@ -30,7 +31,7 @@ class Options(BaseModel):
 
     def phrase(self):
         values = [v for v in (self.q, self.exact, self.semantic) if v is not None]
-        if not values and self.mode is None and self.case_sensitive is None and self.gap is None and self.exclude is None:
+        if not values and self.mode is None and self.case_sensitive is None and self.gap is None and self.exclude is None and not self.glossary:
             return None, None
         if len(values) != 1 or not values[0].strip():
             raise HTTPException(422, "Supply one nonblank phrase")
@@ -39,6 +40,8 @@ class Options(BaseModel):
         mode = self.mode or ("semantic" if self.semantic else "exact")
         if self.case_sensitive is not None and mode != "exact":
             raise HTTPException(422, "Case sensitivity applies to exact search")
+        if self.glossary and mode != "exact":
+            raise HTTPException(422, "Glossary requires exact search")
         if (mode == "proximity") != (self.gap is not None):
             raise HTTPException(422, "Specify gap only for proximity search")
         if self.exclude is not None and not self.exclude.strip():
@@ -109,8 +112,30 @@ def find(session, options):
         query = query.join(first, and_(first.c.id == Version.id, first.c.ordinal == Unit.ordinal))
     if mode == "semantic":
         return semantic.rank(session, query, phrase, options.offset, options.limit)
+    expansions = {}
     if mode == "exact":
-        query = query.where(literal(Unit.content, phrase, options.case_sensitive))
+        direct = literal(Unit.content, phrase, options.case_sensitive)
+        matches = [direct]
+        if options.glossary:
+            definitions = select(GlossaryEntry.source_id, GlossaryEntry.expansion).join(
+                Source, Source.id == GlossaryEntry.source_id
+            ).where(Source.workspace == db.WORKSPACE, Source.connected,
+                    GlossaryEntry.term == phrase.strip().casefold())
+            if options.source_id:
+                definitions = definitions.where(Source.id == options.source_id)
+            expansions = dict(session.execute(definitions).all())
+            for source, term in expansions.items():
+                matches.append(and_(Source.id == source, Unit.content.icontains(term, autoescape=True)))
+        query = query.where(or_(*matches))
     rows = session.execute(query.order_by(Version.id, Unit.ordinal)
                            .offset(options.offset).limit(options.limit))
-    return [{**service.passage(row), "match": mode} if mode else service.passage(row) for row in rows]
+    results = []
+    for row in rows:
+        hit = service.passage(row)
+        if mode:
+            hit["match"] = mode
+        term = expansions.get(hit["source_id"])
+        if term and term.casefold() in hit["content"].casefold():
+            hit.update(match="glossary", expansion=term)
+        results.append(hit)
+    return results

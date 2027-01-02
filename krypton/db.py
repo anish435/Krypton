@@ -52,6 +52,14 @@ class Source(Base):
     connected: Mapped[bool] = mapped_column(default=True)
 
 
+class GlossaryEntry(Base):
+    __tablename__ = "glossary"
+    __table_args__ = (UniqueConstraint("source_id", "term"),)
+    source_id: Mapped[UUID] = mapped_column(ForeignKey("sources.id"))
+    term: Mapped[str]
+    expansion: Mapped[str]
+
+
 class File(Base):
     __tablename__ = "files"
     source_id: Mapped[UUID] = mapped_column(ForeignKey("sources.id"), index=True)

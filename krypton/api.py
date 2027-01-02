@@ -11,9 +11,10 @@ from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 
 from . import db, search, service, storage, sync
-from .db import Batch, Job, Receipt, Source, Unit, Version
+from .db import Batch, GlossaryEntry, Job, Receipt, Source, Unit, Version
 
 
 def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBearer(auto_error=False))):
@@ -53,6 +54,25 @@ def sources():
         rows = session.scalars(select(Source).where(Source.workspace == db.WORKSPACE, Source.connected))
         return [{"id": item.id, "name": item.name, "folder": item.folder,
                  "paused": item.paused, "exclusions": item.exclusions} for item in rows]
+
+
+class GlossaryInput(BaseModel):
+    expansion: str = Field(min_length=1, max_length=200)
+
+
+@router.put("/sources/{source_id}/glossary/{term}")
+def define_term(source_id: UUID, term: str, body: GlossaryInput):
+    term = term.strip().casefold()
+    expansion = body.expansion.strip()
+    if not term or len(term) > 64 or not term.isalnum() or not expansion:
+        raise HTTPException(422, "Enter a short abbreviation and its expansion")
+    with db.Session.begin() as session:
+        service.source(session, source_id, lock=True)
+        statement = insert(GlossaryEntry).values(source_id=source_id, term=term, expansion=expansion)
+        session.execute(statement.on_conflict_do_update(
+            index_elements=["source_id", "term"], set_={"expansion": expansion}
+        ))
+    return {"term": term, "expansion": expansion}
 
 
 @router.put("/sources/{source_id}/files", status_code=202)

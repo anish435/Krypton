@@ -63,3 +63,23 @@ def test_US59_filename(client, upload):
     hit, = hits(client, mode="filename", q="lab-seven")
     assert hit["filename"] == "lab-seven.txt" and hit["match"] == "filename"
     assert not hits(client, exact="lab-seven")
+
+
+def test_US60_glossary(client, upload, source):
+    other = client.post("/sources", json={"name": "Course B"}).json()["id"]
+    for owner in (source, other):
+        upload("notes.txt", b"round trip time\nreal time transfer", owner)
+        worker.process(*worker.claim())
+    path = f"/sources/{source}/glossary/RTT"
+    assert client.put(path, json={"expansion": "round trip time"}).is_success
+    assert not hits(client, exact="RTT")
+    match, = hits(client, exact="RTT", glossary=True)
+    assert match["source_id"] == source and match["match"] == "glossary"
+    assert match["expansion"] == match["content"] == "round trip time"
+    assert not hits(client, exact="RTT", glossary=True, source_id=other)
+    assert client.put(f"/sources/{other}/glossary/rtt", json={"expansion": "real time transfer"}).is_success
+    assert {r["source"]: r["content"] for r in hits(client, exact="RTT", glossary=True)} == {
+        "Course A": "round trip time", "Course B": "real time transfer",
+    }
+    assert client.put(path, json={"expansion": "  "}).status_code == 422
+    assert client.put(path, json={"expansion": "other"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
