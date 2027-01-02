@@ -402,3 +402,23 @@ def test_US16_preview(address, page):
         assert viewer.locator("img").evaluate_all(
             "async imgs => Promise.all(imgs.map(async i => {await i.decode(); return i.naturalWidth}))"
         ) == [768, 900]
+
+
+def test_rapid_queries(address, page):
+    with server(address) as api:
+        source = api.post("/sources", json={"name": "Test"}).json()["id"]
+        api.put(f"/sources/{source}/files?name=test.txt", content=b"first phrase\nsecond phrase").raise_for_status()
+        worker.process(*worker.claim())
+        login(page, address)
+        delayed = []
+        page.route("**/units?*q=first*", lambda route: delayed.append(route))
+        page.route("**/units?*q=second*", lambda route: route.continue_())
+        with page.expect_request("**/units?*q=first*"):
+            search(page, "first")
+        search(page, "second")
+        expect(page.locator("#results li")).to_have_count(1)
+        assert len(delayed) == 1
+        delayed[0].continue_()
+        expect(page.locator("#results")).to_contain_text("second phrase")
+        expect(page.locator("#search-status")).to_contain_text("second")
+        assert "first phrase" not in page.locator("#results").inner_text()

@@ -261,3 +261,142 @@ def test_US65_context(client, upload, monkeypatch):
         assert "Original ranking retained" in fallback["notices"][0]
     finally:
         release.set()
+
+
+def test_inference_replacement(client, tmp_path, monkeypatch):
+    from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    from krypton import semantic
+
+    root = tmp_path / "approved"
+    root.mkdir()
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", str(root))
+    path = root / "notes.txt"
+    path.write_text("sliding window")
+    owner = client.post("/folders", json={"name": "Course A", "folder": "."}).json()["id"]
+    worker.process(*worker.claim())
+    hit, = client.get("/units").json()
+    ref = f"/units/{hit['unit_id']}?version_id={hit['version_id']}"
+    started, resume = Event(), Event()
+    encode = semantic.embed
+
+    def pause(texts, *args):
+        vectors = encode(texts, *args)
+        if started.is_set():
+            assert resume.wait(10)
+        started.set()
+        return vectors
+
+    monkeypatch.setattr(semantic, "embed", pause)
+    with ThreadPoolExecutor(1) as pool:
+        result = pool.submit(client.get, "/units?semantic=sliding%20window")
+        try:
+            assert started.wait(5)
+            path.write_text("new version")
+            assert client.post(f"/sources/{owner}/sync").json()["state"] == "complete"
+            assert client.get(ref).status_code == 404
+        finally:
+            resume.set()
+        assert result.result(15).json() == []
+    worker.process(*worker.claim())
+    new, = client.get("/units").json()
+    assert new["file_id"] == hit["file_id"] and new["version_id"] != hit["version_id"]
+    assert client.get(ref).status_code == 404
+
+
+def test_concurrent_search(client, upload):
+    from threading import Barrier
+    from concurrent.futures import ThreadPoolExecutor
+
+    index(upload, {"notes.txt": "sliding window\nother"})
+    expected, = client.get("/units?exact=sliding%20window").json()
+    barrier = Barrier(4, timeout=8)
+
+    def query(mode):
+        barrier.wait()
+        response = client.get("/units", params={"mode": mode, "q": "sliding window"})
+        assert response.status_code == 200 and response.headers["cache-control"] == "private, no-store"
+        hits = response.json()
+        if mode == "hybrid":
+            hits = hits["hits"]
+        assert [h["unit_id"] for h in hits] == [expected["unit_id"]]
+
+    with ThreadPoolExecutor(4) as pool:
+        tasks = [pool.submit(query, mode) for mode in ("exact", "semantic", "hybrid", "keywords")]
+        for task in tasks:
+            task.result(20)
+
+
+def test_seeded_search(client, source, upload):
+    from collections import Counter
+    import random
+
+    rng = random.Random(63519)
+    other = client.post("/sources", json={"name": "Course B"}).json()["id"]
+    data = {}
+    for i in range(12):
+        owner = source if i % 2 else other
+        content = [f"term{i % 4} red {'snake' if i % 3 else 'code'}", f"unique{i} red"]
+        item = upload(f"note-{i}.txt", "\n".join(content).encode(), owner)
+        worker.process(*worker.claim())
+        job = client.get("/jobs/" + item["job_id"]).json()
+        data[job["version_id"]] = (owner, job["name"], content)
+    counts, ids = Counter(), {}
+    for iteration in range(120):
+        mode = rng.choice(["exact", "keywords", "filename", "proximity"])
+        owner = rng.choice([None, source, other])
+        term = rng.randrange(5)
+        query = {"exact": "red", "keywords": f"red term{term}",
+                 "filename": f"note-{term}", "proximity": f"term{term} red"}[mode]
+        exclusion = rng.choice([None, "snake"])
+        limit, offset = rng.randint(1, 6), rng.randint(0, 8)
+        params = {"mode": mode, "q": query, "limit": limit, "offset": offset}
+        if owner:
+            params["source_id"] = owner
+        if exclusion:
+            params["exclude"] = exclusion
+        if mode == "proximity":
+            params["gap"] = 0
+        expected = []
+        for version, (group, name, content) in sorted(data.items()):
+            if owner and owner != group:
+                continue
+            for sentence in content:
+                if exclusion and exclusion in sentence:
+                    continue
+                if mode == "filename":
+                    if query in name:
+                        expected.append((version, sentence))
+                    break
+                if mode == "exact" or sentence.startswith(f"term{term} red "):
+                    expected.append((version, sentence))
+        rows = client.get("/units", params=params).json()
+        assert [(h["version_id"], h["content"]) for h in rows] == expected[offset:offset+limit], iteration
+        assert len({h["unit_id"] for h in rows}) == len(rows)
+        for row in rows:
+            key = row["version_id"], row["content"]
+            assert ids.setdefault(key, row["unit_id"]) == row["unit_id"]
+        counts[mode] += 1
+    print("seed 63519", dict(counts), "units", len(ids))
+
+
+def test_mode_latency(client, upload, pdf):
+    from statistics import median
+
+    index(upload, {"notes.txt": "sliding window\nsynchronization\nwindow size\npacket loss"})
+    upload("notes.pdf", pdf(["sliding window"]))
+    worker.process(*worker.claim())
+    for mode, query in [("exact", "sliding window"), ("semantic", "sliding window"),
+                        ("fuzzy", "syncronization"), ("hybrid", "sliding window")]:
+        params = {"mode": mode, "q": query, "limit": 5}
+        durations = []
+        for _ in range(6):
+            start = perf_counter()
+            response = client.get("/units", params=params)
+            durations.append((perf_counter() - start) * 1000)
+            assert response.is_success
+            result = response.json()
+            if mode == "hybrid":
+                result = result["hits"]
+            assert result
+        print(mode, "warm median ms", round(median(durations[1:]), 2))
