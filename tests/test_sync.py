@@ -1,9 +1,14 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+import subprocess
+import sys
+import time
+
+from sqlalchemy import func, select
 
 import pytest
 
-from krypton import sync, worker
+from krypton import db, storage, sync, worker
 
 
 @pytest.fixture
@@ -31,6 +36,7 @@ def test_US39_preview(client, root):
     result = client.get("/folders/preview?folder=.").json()
     assert len(result["candidates"]) == 6
     assert len(result["skipped"]) == 2
+    assert all(row['reason'] for row in result['skipped'])
     assert client.get("/sources").json() == []
     assert client.get("/folders/preview?folder=..").status_code == 422
     assert client.get("/folders/preview?folder=C:/").status_code == 422
@@ -179,3 +185,101 @@ def test_identical_bytes_do_not_merge_separate_folder_files(client, root, connec
 def test_folder_requires_approval(client, monkeypatch):
     monkeypatch.setenv("KRYPTON_FOLDER_ROOT", "")
     assert client.get("/folders/preview?folder=.").status_code == 403
+
+
+def drain():
+    # Use the worker's real claim, extract and publication paths without
+    # creating a new interpreter per file in large inventory checks.
+    while ticket := worker.claim():
+        worker.process(*ticket)
+
+
+def test_US11_automatic(client, root, connect, pdf, monkeypatch):
+    source = connect()
+    assert not client.get(source + "/jobs").json()
+    monkeypatch.setenv("KRYPTON_SCAN_SECONDS", "5")
+    process = subprocess.Popen([sys.executable, "-m", "krypton.worker"])
+
+    def wait_for(predicate):
+        deadline = time.monotonic() + 25
+        while not predicate():
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(.1)
+
+    def scans():
+        with db.Session() as session:
+            return list(session.scalars(select(db.Scan).order_by(db.Scan.created)))
+
+    try:
+        wait_for(lambda: len(scans()) >= 2)
+        (root / "final2.pdf").write_bytes(pdf([""] * 6 + ["sliding window"]))
+        wait_for(lambda: client.get("/units?exact=sliding%20window").json())
+        hits = client.get("/units", params={"source_id": source.split("/")[-1],
+                                           "exact": "sliding window"}).json()
+        assert [(h["filename"], h["location"]["page"]) for h in hits] == [("final2.pdf", 7)]
+        count = len(scans())
+        wait_for(lambda: len(scans()) > count)
+        assert scans()[-1].state == "complete" and scans()[-1].jobs == []
+        assert len(client.get(source + "/jobs").json()) == 1
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+    for i in range(3):
+        (root / f"note{i}.txt").write_text(str(i))
+    assert len(client.post(source + "/sync").json()["jobs"]) == 3
+    before = client.get(source + "/jobs").json()
+    assert len(before) == 4
+    root.rename(root.with_name("offline"))
+    failure = client.post(source + "/sync").json()
+    assert failure["state"] == "failed" and failure["error"]
+    assert client.get(source + "/jobs").json() == before
+
+
+def test_US13_inventory(client, root, connect, monkeypatch):
+    for i in range(12):
+        (root / f"{i}.txt").write_text(f"known {i}")
+    source = connect()
+    drain()
+    before = client.get("/units?exact=known").json()
+    assert len({h["file_id"] for h in before}) == 12
+    inventory = client.get(source + "/jobs").json()
+
+    def interrupted(path, **kwargs):
+        if midway:
+            yield path, [], [f"{i}.txt" for i in range(6)]
+        kwargs["on_error"](PermissionError("listing failed"))
+
+    for midway in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(root.__class__, "walk", interrupted)
+            result = client.post(source + "/sync").json()
+        assert result["state"] == "failed" and not result["jobs"]
+        assert client.get(source + "/jobs").json() == inventory
+        assert client.get("/units?exact=known").json() == before
+        with db.Session() as session:
+            assert not session.scalar(select(func.count()).select_from(db.File).where(db.File.removed))
+    for path in root.glob("*.txt"):
+        path.unlink()
+    assert client.post(source + "/sync").json()["state"] == "complete"
+    assert client.get("/units").json() == client.get(source + "/jobs").json() == []
+    with db.Session() as session:
+        assert session.scalar(select(func.count()).select_from(db.File).where(db.File.removed)) == 12
+
+
+def test_partial_snapshot_failure(client, root, connect, monkeypatch):
+    source = connect()
+    for i in range(2):
+        (root / f"{i}.txt").write_text(str(i))
+    save = storage.save
+
+    def fail_second(key, data):
+        if list(db.STORAGE.glob("*")):
+            raise OSError("no space")
+        save(key, data)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(storage, "save", fail_second)
+        assert client.post(source + "/sync").json()["state"] == "failed"
+    assert not list(db.STORAGE.glob("*"))
+    assert client.get(source + "/jobs").json() == []
+    assert len(client.post(source + "/sync").json()["jobs"]) == 2

@@ -48,6 +48,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <input id="folder" placeholder="Relative folder" aria-label="Relative folder">
 <button id="inspect">Preview folder</button>
 <button id="connect" disabled>Connect folder</button>
+<button id="dismiss" hidden>Close preview</button>
 <ul id="candidates"></ul>
 <div id="controls" hidden>
 <input id="exclude" placeholder="Excluded folders, comma separated" aria-label="Excluded folders">
@@ -271,7 +272,8 @@ async function refresh() {
   }
 }
 el("sources").onchange = el("refresh").onclick = handle(refresh);
-el("folder").oninput = () => {
+el("dismiss").onclick = el("folder").oninput = () => {
+  el("dismiss").hidden = true;
   el("connect").disabled = true;
   el("candidates").replaceChildren();
 };
@@ -282,11 +284,12 @@ el("inspect").onclick = handle(async () => {
   el("candidates").replaceChildren();
   for (const name of result.candidates) row("candidates", name);
   for (const skip of result.skipped) row("candidates", skip.name + " · " + skip.reason);
+  el("dismiss").hidden = false;
   el("connect").disabled = false;
 });
 el("connect").onclick = handle(async () => {
   const result = await api("/folders", "POST", {folder: el("folder").value, name: el("label").value});
-  el("connect").disabled = true;
+  el("dismiss").click();
   await sources(result.id);
   el("message").textContent = result.scan.error || result.scan.state;
 });
