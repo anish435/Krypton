@@ -114,7 +114,10 @@ def control(key: UUID, action: str) -> dict:
             job.state = "cancelled"
         elif action == "urgent" and job.state == "queued":
             job.urgent = True
-        return job_status(row)
+        result = job_status(row)
+        if action == "cancel" and job.state in ("ready", "failed"):
+            result["message"] = "Job already finished"
+        return result
 
 
 def published():

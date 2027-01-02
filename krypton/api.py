@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from . import db, semantic, service, storage, sync
 from .db import Batch, Job, Receipt, Source, Unit, Version
@@ -115,7 +115,12 @@ def units(source_id: UUID | None = None, exact: str | None = Query(None, min_len
     if kind:
         query = query.where(Version.kind == kind)
     if exact:
-        query = query.where(Unit.content.contains(exact, autoescape=True))
+        # Speech recognition supplies sentence casing independently of the spoken words.
+        transcript = Version.kind.in_(("mp4", "mov"))
+        query = query.where(or_(
+            and_(transcript, Unit.content.icontains(exact, autoescape=True)),
+            and_(~transcript, Unit.content.contains(exact, autoescape=True)),
+        ))
     with db.Session() as session:
         if semantic_query:
             return semantic.rank(session, query, semantic_query, offset, limit)

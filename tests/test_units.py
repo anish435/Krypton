@@ -37,3 +37,24 @@ def test_integrity_failure(tmp_path, monkeypatch):
     storage.save(version.id, b"data")
     with pytest.raises(storage.InvalidFile, match="integrity"):
         storage.read(version)
+
+
+def test_document_bounds(monkeypatch):
+    from io import BytesIO
+    from zipfile import ZipFile
+    import pymupdf
+
+    with pymupdf.open() as doc:
+        doc.new_page(width=2500, height=2000)
+        with pytest.raises(storage.InvalidFile, match="too large"):
+            extract.recognize(doc[0])
+    archive = BytesIO()
+    with ZipFile(archive, "w") as doc:
+        for i in range(2001):
+            doc.writestr(str(i), b"")
+    with pytest.raises(storage.InvalidFile, match="expansion limit"):
+        list(extract.docx(archive.getvalue()))
+    monkeypatch.setattr(db, "WORDS", 1)
+    monkeypatch.setattr(storage, "read", lambda version: b"word " * 50_001)
+    with pytest.raises(storage.InvalidFile, match="Passage limit"):
+        extract.extract(SimpleNamespace(kind="txt", id=uuid4(), digest="unused"))

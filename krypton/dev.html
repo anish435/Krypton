@@ -339,7 +339,8 @@ async function refresh() {
     const item = row("jobs", [job.name, job.state, job.error, job.job_id].filter(Boolean).join(" · "));
     const commands = job.state === "queued" ? ["urgent", "cancel"] : job.state === "failed" ? ["retry"] : [];
     for (const op of commands) action(item, op, async () => {
-      await api("/jobs/" + job.job_id + "/" + op, "POST");
+      const outcome = await api("/jobs/" + job.job_id + "/" + op, "POST");
+      if (outcome.message) el("message").textContent = outcome.message;
       await refresh();
     });
   }

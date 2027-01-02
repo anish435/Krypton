@@ -9,7 +9,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from krypton import db, sync
+from krypton import db, sync, worker
 
 
 @pytest.fixture
@@ -235,3 +235,100 @@ def test_US33_US34_saved_label(address, page):
         page.click("#saved")
         expect(page.locator("#viewer")).to_contain_text("Networks II")
         expect(page.locator("#viewer")).to_contain_text("protocol")
+
+
+def test_US02_progress(address, page, pdf):
+    with server(address) as api:
+        source = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        login(page, address)
+        page.set_input_files("#files", {
+            "name": "quartz.pdf", "mimeType": "application/pdf", "buffer": pdf(["quartz-428"]),
+        })
+        page.click("#submit")
+        jobs = page.locator("#jobs li")
+        expect(jobs).to_have_count(1)
+        queued, = api.get(f"/sources/{source}/jobs").json()
+        key = queued["job_id"]
+        expect(jobs).to_contain_text("queued")
+        expect(jobs).to_contain_text(key)
+        ticket = worker.claim()
+        assert str(ticket[0]) == key
+        page.click("#refresh")
+        expect(jobs).to_contain_text("processing")
+        expect(jobs).to_contain_text(key)
+        search(page, "quartz-428")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        assert not api.get("/units?exact=quartz-428").json()
+        worker.process(*ticket)
+        failed = api.put(f"/sources/{source}/files?name=bad.pdf", content=b"%PDF-1.7\nbroken").json()
+        process_one()
+        page.reload()
+        login(page, address)
+        expect(jobs).to_have_count(2)
+        expect(jobs.filter(has_text=key)).to_contain_text("ready")
+        expect(jobs.filter(has_text=failed["job_id"])).to_contain_text("failed")
+        search(page, "quartz-428")
+        expect(page.locator("#results li")).to_have_count(1)
+        expect(page.locator("#results")).to_contain_text("quartz.pdf")
+        hit, = api.get("/units?exact=quartz-428").json()
+        assert hit["content"] == "quartz-428" and hit["version_id"] == queued["version_id"]
+
+
+def test_US08_exact_restart(address, page, pdf):
+    with server(address) as api:
+        a, b = [api.post("/sources", json={"name": name}).json()["id"]
+                for name in ("Course A", "Course B")]
+        data = pdf(["sliding window"])
+        original = api.put(f"/sources/{a}/files?name=final2.pdf", content=data).json()
+        for owner, text in ((a, b"protocol sliding window"), (b, b"protocol other")):
+            api.put(f"/sources/{owner}/files?name=notes.txt", content=text).raise_for_status()
+        api.put(f"/sources/{a}/files?name=sliding-window.txt", content=b"attendance").raise_for_status()
+        for _ in range(4):
+            worker.process(*worker.claim())
+    with server(address) as api:
+        login(page, address)
+        page.set_input_files("#files", {"name": "duplicate.pdf", "mimeType": "application/pdf",
+                                        "buffer": data})
+        page.click("#submit")
+        expect(page.locator("#receipt")).to_contain_text("duplicate.pdf · duplicate")
+        expect(page.locator("#receipt")).to_contain_text(original["job_id"])
+        search(page, "sliding window")
+        results = page.locator("#results li")
+        expect(results).to_have_count(2)
+        for name in ("final2.pdf", "notes.txt"):
+            expect(results.filter(has_text=name)).to_contain_text("sliding window")
+        assert len(api.get("/units?exact=sliding%20window&kind=pdf").json()) == 1
+        search(page, "protocol")
+        expect(results).to_have_count(2)
+        for name in ("Course A", "Course B"):
+            expect(results.filter(has_text=name)).to_contain_text("notes.txt")
+        assert len({r["file_id"] for r in api.get("/units?exact=protocol").json()}) == 2
+        search(page, "nonexistent-term-771")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        expect(page.locator("#query")).to_have_value("nonexistent-term-771")
+        assert len(list(db.STORAGE.iterdir())) == 4
+
+
+def test_US14_heading(address, page):
+    from io import BytesIO
+    from docx import Document
+
+    doc = Document()
+    doc.add_heading("First", 1)
+    doc.add_paragraph("other")
+    doc.add_heading("Second", 1)
+    doc.add_paragraph("token rotation")
+    data = BytesIO()
+    doc.save(data)
+    with server(address) as api:
+        owner = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        path = f"/sources/{owner}/files"
+        api.put(path, params={"name": "labs.docx"}, content=data.getvalue()).raise_for_status()
+        process_one()
+        login(page, address)
+        search(page, "token rotation")
+        page.get_by_role("button", name="Open", exact=True).click()
+        viewer = page.locator("#viewer")
+        expect(viewer).to_contain_text("labs.docx · Second · Course A")
+        expect(viewer.locator("mark")).to_have_text("token rotation")
+        assert api.get("/units?exact=token%20rotation").json()[0]["location"]["heading_path"] == ["Second"]

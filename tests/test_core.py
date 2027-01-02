@@ -24,6 +24,7 @@ def test_US01_US02_US03_upload_and_index(client, source, upload, pdf):
     assert not worker.run_once()
     hits = client.get("/units?exact=sliding%20window").json()
     assert len(hits) == 2
+    assert client.get("/units?exact=Sliding%20Window").json() == []
     by_type = {hit["type"]: hit for hit in hits}
     loc = by_type["txt"]["location"]
     assert loc["section"] == "Section 2"
@@ -35,29 +36,77 @@ def test_US01_US02_US03_upload_and_index(client, source, upload, pdf):
         status = client.get("/jobs/" + item["job_id"]).json()
         assert status["state"] == "ready"
         assert status["job_id"] == item["job_id"]
-        assert by_type[item["name"].split(".")[1]]["version_id"] == status["version_id"]
+        hit = by_type[item["name"].split(".")[1]]
+        assert hit["version_id"] == status["version_id"]
+        assert hit["file_id"] == status["file_id"] == item["file_id"]
+        assert hit["source_id"] == source and hit["source"] == "Course A"
     assert by_type["pdf"]["source_id"] == source
     print("Real TXT/PDF ingestion", [(h["filename"], h["location"]) for h in hits])
 
 
 def test_US07_retry(client, upload, pdf):
+    from threading import Barrier
+    from krypton import storage
+
     upload("notes.txt", b"safety net")
-    worker.run_once()
-    item = upload("trial.pdf", pdf(["trial passage", "recovery-marker"]))
+    worker.process(*worker.claim())
+    raw = pdf(["trial passage", "recovery-marker"])
+    item = upload("trial.pdf", raw)
     key = item["job_id"]
     ticket = worker.claim()
-    worker.finish(*ticket, [{"content": "trial passage", "location": {"page": 1}}], "Temporary error")
-    assert client.get("/jobs/" + key).json()["error"] == "Temporary error"
-    assert [h["content"] for h in client.get("/units").json()] == ["safety net"]
-    with ThreadPoolExecutor(2) as pool:
-        results = list(pool.map(lambda _: client.post(f"/jobs/{key}/retry").json(), range(2)))
-    assert all(r["state"] == "queued" for r in results)
-    with ThreadPoolExecutor(2) as pool:
-        assert sum(pool.map(lambda _: worker.run_once(), range(2))) == 1
-    assert len(client.get("/units?exact=recovery-marker").json()) == 1
     with db.Session() as session:
-        assert session.scalar(select(func.count()).select_from(db.Attempt).where(
-            db.Attempt.job_id == UUID(key))) == 2
+        version = session.get(db.Job, ticket[0]).version_id
+    # Simulate a transient failed read of the isolated snapshot.
+    path = storage.path(version)
+    path.write_bytes(raw[:-1])
+    worker.process(*ticket)
+    status = client.get("/jobs/" + key).json()
+    assert status["state"] == "failed" and "integrity" in status["error"]
+    assert [h["content"] for h in client.get("/units").json()] == ["safety net"]
+    path.write_bytes(raw)
+    barrier = Barrier(2, timeout=5)
+
+    def retry():
+        barrier.wait()
+        return client.post(f"/jobs/{key}/retry").json()
+
+    with ThreadPoolExecutor(2) as pool:
+        results = [future.result(10) for future in [pool.submit(retry) for _ in range(2)]]
+    assert all(r["state"] == "queued" for r in results)
+    active = worker.claim()
+    assert active[0] == ticket[0] and active[1] != ticket[1]
+    assert worker.claim() is None
+    with db.Session() as session:
+        attempts = session.scalars(select(db.Attempt).where(db.Attempt.job_id == ticket[0])).all()
+        assert sorted(a.state for a in attempts) == ["failed", "processing"]
+        assert session.query(db.Unit).filter_by(version_id=version).count() == 0
+    worker.process(*active)
+    hit, = client.get("/units?exact=recovery-marker").json()
+    assert hit["version_id"] == str(version)
+    with db.Session() as session:
+        assert session.query(db.Job).filter_by(version_id=version, state="ready").count() == 1
+        assert session.query(db.Unit).filter_by(version_id=version).count() == 2
+        assert session.query(db.Attempt).filter_by(job_id=ticket[0], state="ready").count() == 1
+    assert len(list(db.STORAGE.iterdir())) == 2
+
+
+def test_US07_mid_extraction(client, upload, pdf, monkeypatch):
+    from krypton import extract
+    item = upload("trial.pdf", pdf(["trial passage", "recovery-marker"]))
+    original = extract.pdf
+
+    def interrupted(data):
+        yield next(original(data))
+        raise OSError("read interrupted")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(extract, "pdf", interrupted)
+        worker.process(*worker.claim())
+    assert client.get("/jobs/" + item["job_id"]).json()["state"] == "failed"
+    assert not client.get("/units").json()
+    assert client.post("/jobs/" + item["job_id"] + "/retry").is_success
+    worker.process(*worker.claim())
+    assert len(client.get("/units?exact=recovery-marker").json()) == 1
 
 
 def test_US08_source_scope(client, upload):
@@ -102,9 +151,14 @@ def test_concurrent_duplicate_and_pagination(client, upload):
         results = list(pool.map(lambda name: upload(name, b"one\ntwo"), ["a.txt", "b.txt"]))
     assert {row["status"] for row in results} == {"accepted", "duplicate"}
     assert len({row["job_id"] for row in results}) == 1
+    assert len({row["file_id"] for row in results}) == 1
+    assert len(list(db.STORAGE.iterdir())) == 1
     worker.run_once()
     assert client.get("/units?limit=1").json()[0]["content"] == "one"
     assert client.get("/units?limit=1&offset=1").json()[0]["content"] == "two"
+    with db.Session() as session:
+        assert session.query(db.Job).count() == session.query(db.Attempt).count() == 1
+        assert session.query(db.Unit).count() == 2
 
 
 def test_abandoned_process(client, upload):
@@ -120,3 +174,14 @@ def test_abandoned_process(client, upload):
         job.lease = session.scalar(select(func.now()))
     assert worker.run_once()
     assert client.get("/units").json()[0]["content"] == "durable"
+
+
+def test_US08_failed_duplicate(client, upload):
+    original = upload("bad.pdf", b"%PDF-1.7\ninvalid")
+    worker.process(*worker.claim())
+    assert client.get("/jobs/" + original["job_id"]).json()["state"] == "failed"
+    copy = upload("copy.pdf", b"%PDF-1.7\ninvalid")
+    assert copy["status"] == "accepted" and copy["job_id"] != original["job_id"]
+    worker.process(*worker.claim())
+    assert not client.get("/units").json()
+    assert len(list(db.STORAGE.iterdir())) == 2
