@@ -23,7 +23,6 @@ def test_US14_US52_docx(client, upload, pdf):
     data = BytesIO()
     doc.save(data)
     upload("labs.docx", data.getvalue())
-    damaged = upload("bad.docx", b"PK\x03\x04broken")
     upload("notes.txt", b"window size")
     upload("notes.pdf", pdf(["window size"]))
     while worker.run_once():
@@ -37,7 +36,12 @@ def test_US14_US52_docx(client, upload, pdf):
     assert text[loc["start"]:loc["end"]] == "token rotation"
     intro = client.get("/units?exact=Introduction").json()[0]
     assert intro["location"] == {"heading_path": [], "start": 0, "end": 12}
+    before = client.get("/units?exact=window%20size").json()
+    assert {h["filename"] for h in before} == {"notes.txt", "notes.pdf"}
+    damaged = upload("bad.docx", b"PK\x03\x04broken")
+    assert worker.run_once()
     failure = client.get("/jobs/" + damaged["job_id"]).json()
+    assert client.get("/units?exact=window%20size").json() == before
     assert failure["state"] == "failed" and "Corrupt DOCX" in failure["error"]
     with db.Session() as session:
         assert session.query(db.Unit).filter_by(version_id=failure["version_id"]).count() == 0
@@ -116,14 +120,31 @@ def make_video(tmp_path, duration, audio=False):
     return path.read_bytes()
 
 
-def test_US17_video(client, upload, tmp_path):
-    original = upload("silent.mp4", make_video(tmp_path, 120))
+def test_US17_video(client, upload, tmp_path, monkeypatch):
+    root = tmp_path / "approved"
+    root.mkdir()
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", str(root))
+    recording = root / "silent.mp4"
+    recording.write_bytes(make_video(tmp_path, 1))
+    owner = client.post("/folders", json={"name": "Video", "folder": "."}).json()["id"]
+    versions = []
+    for duration in (1, 2, 120):
+        if duration != 1:
+            recording.write_bytes(make_video(tmp_path, duration))
+            assert len(client.post(f"/sources/{owner}/sync").json()["jobs"]) == 1
+        assert worker.run_once()
+        original, = client.get(f"/sources/{owner}/jobs").json()
+        versions.append(original["version_id"])
+    assert len(set(versions)) == 3
+    with db.Session() as session:
+        assert session.query(db.Version).filter_by(file_id=original["file_id"]).count() == 3
     upload("speech.mp4", make_video(tmp_path, 50, audio=True))
     while worker.run_once():
         pass
     hits = client.get("/units").json()
     silent = [r for r in hits if r["filename"] == "silent.mp4"]
     assert len(silent) == 12
+    assert all(h["file_id"] == original["file_id"] for h in silent)
     assert len({r["location"]["segment_id"] for r in silent}) == 12
     status = client.get("/jobs/" + original["job_id"]).json()
     assert status["state"] == "ready"
