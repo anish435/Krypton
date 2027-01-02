@@ -106,3 +106,82 @@ def test_US15_unrelated(client, upload):
     assert not hits(client, mode="fuzzy", q="watermelon")
     assert not hits(client, mode="fuzzy", q="sy")
     assert client.get("/units?mode=fuzzy&q=...").status_code == 422
+
+
+def test_US61_label(client, upload):
+    from io import BytesIO
+    from PIL import Image, ImageDraw, ImageFont
+    from hashlib import sha256
+    from uuid import UUID
+    from krypton import db, storage
+
+    for name, text in [("001.png", "Link Layer"), ("002.png", "")]:
+        image = Image.new("RGB", (768, 300), "white")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((40, 40, 725, 260), outline="black", width=3)
+        draw.text((110, 101), text, font=ImageFont.truetype("arial.ttf", 62), fill="black")
+        output = BytesIO()
+        image.save(output, "PNG")
+        data = output.getvalue()
+        item = upload(name, data)
+        assert worker.run_once()
+        job = client.get("/jobs/" + item["job_id"]).json()
+        assert job["state"] == "ready"
+        original = storage.path(UUID(job["version_id"])).read_bytes()
+        assert sha256(original).digest() == sha256(data).digest()
+    match, = hits(client, mode="image_text", q="Link Layer")
+    assert match["filename"] == "001.png" and "Link Layer" in match["content"]
+    assert match["artifact"] and match["match"] == "image_text"
+    assert not hits(client, exact="Link Layer")
+    with db.Session.begin() as session:
+        unit = session.get(db.Unit, UUID(match["unit_id"]))
+        unit.content = ""
+        unit.representation = "thumbnail-png-v1"
+    assert not hits(client, mode="image_text", q="Link Layer")
+    path = f"/units/{match['unit_id']}/ocr?version_id={match['version_id']}"
+    assert client.post(path).is_success
+    assert client.post(path).is_success
+    restored, = hits(client, mode="image_text", q="Link Layer")
+    assert restored == match
+
+
+def test_US64_speech(client, upload, tmp_path):
+    from PIL import Image, ImageDraw, ImageFont
+    import subprocess
+    from krypton import video
+
+    for spoken in (False, True):
+        image = Image.new("RGB", (640, 360), "#eeefee")
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((125, 140, 510, 241), fill="black")
+        for x in (135, 490):
+            draw.line((x, 140, x, 40), fill="black", width=7)
+        for x in range(160, 475, 40):
+            draw.rectangle((x, 180, x+24, 200), fill="green")
+        if not spoken:
+            draw.text((90, 275), "default gateway", font=ImageFont.truetype("arial.ttf", 38), fill="black")
+        frame = tmp_path / "router.png"
+        image.save(frame)
+        name = "speech.mp4" if spoken else "silent.mp4"
+        path = tmp_path / name
+        args = [video.binary("ffmpeg"), "-v", "error", "-loop", "1", "-framerate", "4", "-i", str(frame)]
+        if spoken:
+            subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                            "Add-Type -AssemblyName System.Speech; "
+                            "$voice = [System.Speech.Synthesis.SpeechSynthesizer]::new(); "
+                            "$voice.SelectVoice('Microsoft David Desktop'); "
+                            "$voice.SetOutputToWaveFile('gateway.wav'); "
+                            "$voice.Speak('Default gateway.'); $voice.Dispose()"],
+                           cwd=tmp_path, check=True, timeout=20)
+            args += ["-i", str(tmp_path / "gateway.wav"), "-af", "adelay=2000,apad", "-c:a", "aac"]
+        subprocess.run(args + ["-t", "10", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
+                       check=True, timeout=30)
+        upload(name, path.read_bytes())
+        assert worker.run_once()
+    units = client.get("/units").json()
+    assert len(units) == 2
+    silent = next(row for row in units if row["filename"] == "silent.mp4")
+    assert silent["artifact"] and not silent["content"]
+    match, = hits(client, mode="speech", q="default gateway")
+    assert match["filename"] == "speech.mp4" and match["location"]["start"] <= 2 < match["location"]["end"]
+    assert match["match"] == "speech" and not hits(client, mode="speech", q="default gateway", kind="txt")

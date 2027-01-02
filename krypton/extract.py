@@ -57,13 +57,17 @@ def pdf(data: bytes) -> Iterator[dict]:
             yield from passages(text, {"page": number})
 
 
-def recognize(page: pymupdf.Page) -> str:
-    if page.rect.width * page.rect.height > 4_000_000:
-        raise InvalidFile("Page too large for OCR")
+def ensure_tesseract():
     if not shutil.which("tesseract") and os.name == "nt":
         pytesseract.pytesseract.tesseract_cmd = str(
             Path(os.environ["ProgramFiles"]) / "Tesseract-OCR" / "tesseract.exe"
         )
+
+
+def recognize(page: pymupdf.Page) -> str:
+    if page.rect.width * page.rect.height > 4_000_000:
+        raise InvalidFile("Page too large for OCR")
+    ensure_tesseract()
     pixmap = page.get_pixmap(matrix=pymupdf.Matrix(3, 3), colorspace=pymupdf.csRGB)
     image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
     return pytesseract.image_to_string(image, lang="eng", timeout=25)
@@ -104,11 +108,19 @@ def thumbnail(data: bytes, kind: str) -> bytes:
         return output.getvalue()
 
 
+def image_label(data: bytes) -> str:
+    ensure_tesseract()
+    with Image.open(BytesIO(data)) as image:
+        return pytesseract.image_to_string(image, lang="eng", timeout=25).strip()
+
+
 def image(data: bytes, kind: str) -> dict:
     artifact = uuid4()
-    storage.save(artifact, thumbnail(data, kind))
-    return {"content": "", "location": {"image": True},
-            "representation": "thumbnail-png-v1", "artifact": artifact}
+    png = thumbnail(data, kind)
+    text = image_label(png)
+    storage.save(artifact, png)
+    return {"content": text, "location": {"image": True},
+            "representation": "thumbnail-png-v1+ocr-eng-v1", "artifact": artifact}
 
 
 def extract(version: db.Version) -> list[dict]:

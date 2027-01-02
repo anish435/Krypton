@@ -11,7 +11,8 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from . import db, semantic, service
 from .db import File, GlossaryEntry, Source, Unit, Version
 
-Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy"]
+Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy", "speech", "image_text"]
+IMAGES = ("png", "jpg", "jpeg")
 VIDEO = ("mp4", "mov")
 
 
@@ -149,6 +150,11 @@ def find(session, options):
         query = query.where(Version.kind == options.kind)
     if options.exclude:
         query = query.where(~Unit.content.icontains(options.exclude, autoescape=True))
+    if mode in ("speech", "image_text"):
+        types = VIDEO if mode == "speech" else IMAGES
+        query = query.where(Version.kind.in_(types), Unit.content.icontains(phrase, autoescape=True))
+    if mode in ("exact", "semantic", "keywords", "proximity", "fuzzy"):
+        query = query.where(~Version.kind.in_(IMAGES))
     if mode in ("keywords", "proximity"):
         return match_rows(session, query, options, mode, phrase)
     if mode == "filename":

@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.dialects.postgresql import insert
 
-from . import db, search, service, storage, sync
+from . import db, extract, search, service, storage, sync
 from .db import Batch, GlossaryEntry, Job, Receipt, Source, Unit, Version
 
 
@@ -309,6 +309,30 @@ def thumbnail(unit_id: UUID, version_id: UUID):
             raise HTTPException(404, "Thumbnail unavailable")
         return FileResponse(storage.path(row[-1].artifact), media_type="image/png",
                             headers={"Cache-Control": "private, no-store"})
+
+
+@router.post("/units/{unit_id}/ocr")
+def backfill_ocr(unit_id: UUID, version_id: UUID):
+    query = service.published().where(Unit.id == unit_id, Version.id == version_id,
+                                      Version.kind.in_(search.IMAGES))
+    with db.Session() as session:
+        row = session.execute(query).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        if row[-1].representation != "thumbnail-png-v1":
+            return service.passage(row)
+        data = storage.read(row[2])
+        kind = row[2].kind
+    label = extract.image_label(extract.thumbnail(data, kind))
+    with db.Session.begin() as session:
+        row = session.execute(query.with_for_update(of=[Source, Unit])).first()
+        if not row:
+            raise HTTPException(404, "Image unavailable")
+        unit = row[-1]
+        if unit.representation == "thumbnail-png-v1":
+            unit.content = label
+            unit.representation = "thumbnail-png-v1+ocr-eng-v1"
+        return service.passage(row)
 
 
 app.include_router(router)

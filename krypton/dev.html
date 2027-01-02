@@ -33,7 +33,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
 <button type="button" id="upload-shortcut">Upload</button>
-<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="speech">Speech</option><option value="image_text">Image labels</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
 <label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
 <label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
 <details><summary>Search options</summary>
@@ -199,6 +199,8 @@ el("saved").onclick = handle(() => openResult(JSON.parse(localStorage.getItem(sa
 function showPassage(hit) {
   const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
   const item = row("results", hit.match === "filename" ? label + " · Filename match" : label);
+  if (hit.match === "image_text") item.append(" · Image label");
+  if (hit.match === "speech") item.append(" · Speech");
   if (hit.expansion) item.append(" · Glossary match: " + hit.expansion);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
