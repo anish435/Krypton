@@ -4,14 +4,15 @@ from uuid import UUID
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from . import db, service, storage, sync
+from . import db, semantic, service, storage, sync
 from .db import Batch, Job, Receipt, Source, Unit, Version
 
 
@@ -25,6 +26,10 @@ def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBea
 
 app = FastAPI(title="Krypton ingestion")
 router = APIRouter(dependencies=[Depends(authorize)])
+
+
+def no_store(response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
 
 
 @app.get("/", include_in_schema=False)
@@ -95,22 +100,31 @@ def retry(job_id: UUID):
     return service.control(job_id, "retry")
 
 
-@router.get("/units")
+@router.get("/units", dependencies=[Depends(no_store)])
 def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500),
-          offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
-    """Development adapter for published units. No ranking or semantic retrieval."""
+          semantic_query: str | None = Query(None, alias="semantic", min_length=1, max_length=500),
+          kind: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    """List ready units or search by one nonblank exact or semantic phrase."""
+    if exact is not None and semantic_query is not None:
+        raise HTTPException(422, "Choose one search mode")
+    if any(value is not None and not value.strip() for value in (exact, semantic_query)):
+        raise HTTPException(422, "Enter a nonblank query")
     query = service.published()
     if source_id:
         query = query.where(Source.id == source_id)
+    if kind:
+        query = query.where(Version.kind == kind)
     if exact:
         query = query.where(Unit.content.contains(exact, autoescape=True))
     with db.Session() as session:
+        if semantic_query:
+            return semantic.rank(session, query, semantic_query, offset, limit)
         return [service.passage(row) for row in session.execute(
             query.order_by(Version.id, Unit.ordinal).offset(offset).limit(limit)
         )]
 
 
-@router.get("/units/{unit_id}")
+@router.get("/units/{unit_id}", dependencies=[Depends(no_store)])
 def resolve(unit_id: UUID, version_id: UUID):
     with db.Session() as session:
         row = session.execute(service.published().where(
@@ -202,19 +216,27 @@ def cancel_upload(upload_id: UUID):
         return receipt_info(item)
 
 
-@router.put("/uploads/{upload_id}")
-async def transfer(upload_id: UUID, request: Request):
+def transfer_status(upload_id: UUID):
     with db.Session() as session:
         item, _ = pending(session, upload_id)
-        if item.state != "pending":
-            return receipt_info(item)
-    error = None
+        return receipt_info(item)
+
+
+@router.put("/uploads/{upload_id}")
+async def transfer(upload_id: UUID, request: Request):
+    existing = await run_in_threadpool(transfer_status, upload_id)
+    if existing["status"] != "pending":
+        return existing
     try:
         data = await receive(request)
     except ClientDisconnect:
-        return cancel_upload(upload_id)
+        return await run_in_threadpool(cancel_upload, upload_id)
     except HTTPException as exc:
-        error = exc.detail
+        return await run_in_threadpool(complete_transfer, upload_id, b"", exc.detail)
+    return await run_in_threadpool(complete_transfer, upload_id, data)
+
+
+def complete_transfer(upload_id: UUID, data: bytes, error: str | None = None):
     with db.Session.begin() as session:
         item, owner = pending(session, upload_id, lock=True)
         if item.state != "pending":
@@ -222,11 +244,14 @@ async def transfer(upload_id: UUID, request: Request):
         if not error:
             try:
                 service.source(session, owner.id, lock=True)
-                result = service.submit(session, owner, item.name, data)
+                with session.begin_nested():
+                    result = service.submit(session, owner, item.name, data)
                 item.state = result["status"]
                 item.job_id = result["job_id"]
             except storage.InvalidFile as exc:
                 error = str(exc)
+            except OSError:
+                error = "Could not store file. Check local storage and retry."
         if error:
             item.state = "rejected"
             item.error = error
@@ -235,6 +260,7 @@ async def transfer(upload_id: UUID, request: Request):
 
 class FolderInput(SourceInput):
     folder: str
+    exclusions: list[str] = Field(default_factory=list)
 
 
 class FolderSettings(BaseModel):
@@ -243,14 +269,15 @@ class FolderSettings(BaseModel):
 
 
 @router.get("/folders/preview")
-def preview(folder: str):
-    return sync.preview(folder)
+def preview(folder: str, exclusions: list[str] = Query(default_factory=list)):
+    return sync.preview(folder, exclusions)
 
 
 @router.post("/folders", status_code=201)
 def connect(body: FolderInput):
-    sync.preview(body.folder)
-    item = service.create_source(body.name, body.folder)
+    exclusions = [sync.relative(value).as_posix() for value in body.exclusions]
+    sync.preview(body.folder, exclusions)
+    item = service.create_source(body.name, body.folder, exclusions)
     return {"id": item.id, "scan": sync.scan(item.id)}
 
 
@@ -277,7 +304,8 @@ def thumbnail(unit_id: UUID, version_id: UUID):
         )).first()
         if not row:
             raise HTTPException(404, "Thumbnail unavailable")
-        return FileResponse(storage.path(row[-1].artifact), media_type="image/png")
+        return FileResponse(storage.path(row[-1].artifact), media_type="image/png",
+                            headers={"Cache-Control": "private, no-store"})
 
 
 app.include_router(router)

@@ -8,7 +8,10 @@ import pytest
 import uvicorn
 from playwright.sync_api import expect, sync_playwright
 
-from krypton import db, worker
+from sqlalchemy import event, func, select
+from sqlalchemy.orm import Session
+
+from krypton import db, storage, worker
 from krypton.api import app
 
 
@@ -48,7 +51,7 @@ def test_US33_US34_labels(client, upload):
 def test_US35_US36_preview(live, client, source, tmp_path, pdf):
     doc = tmp_path / "notes.pdf"
     note = tmp_path / "notes.txt"
-    doc.write_bytes(pdf(["slide"]).ljust(2000000, b" "))
+    doc.write_bytes(sized_pdf(pdf, 2_000_000))
     note.write_bytes(b"notes".ljust(3000000, b" "))
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(channel="chrome", headless=True)
@@ -59,12 +62,13 @@ def test_US35_US36_preview(live, client, source, tmp_path, pdf):
         page.set_input_files("#files", [doc, note])
         expect(page.locator("#total")).to_have_text("5000000 bytes total")
         expect(page.locator("#preview")).to_contain_text("notes.pdf")
+        expect(page.locator("#preview")).to_contain_text("notes.txt")
         assert client.get(f"/sources/{source}/jobs").json() == []
         page.locator("#preview button").first.click()
         page.click("#submit")
         expect(page.locator("#receipt")).to_contain_text("notes.txt · accepted")
-        assert len(client.get(f"/sources/{source}/jobs").json()) == 1
-        doc.write_bytes(pdf(["large"]).ljust(11 * 1024**2, b" "))
+        assert [item["name"] for item in client.get(f"/sources/{source}/jobs").json()] == ["notes.txt"]
+        doc.write_bytes(sized_pdf(pdf, 11 * 1024**2))
         page.set_input_files("#files", doc)
         expect(page.locator("#preview")).to_contain_text("notes.pdf")
         expect(page.locator("#submit")).to_be_disabled()
@@ -72,10 +76,22 @@ def test_US35_US36_preview(live, client, source, tmp_path, pdf):
         browser.close()
 
 
+def sized_pdf(pdf, size):
+    # Preserve xref offsets and the end marker at the physical end of the file.
+    data = pdf(["boundary"])
+    pos = data.rindex(b"startxref")
+    return data[:pos].ljust(size - len(data[pos:]), b" ") + data[pos:]
+
+
 def test_US36_limit(client, source, upload, pdf):
-    data = pdf(["boundary"]).ljust(db.LIMIT, b" ")
+    assert db.LIMIT == 10 * 1024**2
+    data = sized_pdf(pdf, db.LIMIT)
     assert upload("boundary.pdf", data)["job_id"]
-    result = client.put(f"/sources/{source}/files?name=large.pdf", content=data + b" ")
+    assert worker.run_once()
+    assert client.get("/units?exact=boundary").json()[0]["location"]["page"] == 1
+    path = f"/sources/{source}/files?name=large.pdf"
+    assert client.put(path, content=data + b" ").status_code == 413
+    result = client.put(path, content=sized_pdf(pdf, 11 * 1024**2))
     assert result.status_code == 413
 
 
@@ -84,8 +100,13 @@ def test_US37_receipts(client, source):
     batch = client.post(path, json={"names": ["a.txt", "b.txt", "c.txt", "bad.exe"]}).json()
     for entry in batch["files"]:
         client.put("/uploads/" + entry["id"], content=entry["name"].encode())
-    client.post(path, json={"names": ["other.txt"]})
+    first = client.get("/batches/" + batch["id"]).json()
+    other = client.post(path, json={"names": ["other.txt"]}).json()
+    assert client.put("/uploads/" + other["files"][0]["id"], content=b"other").json()["job_id"]
+    assert client.get("/batches/" + batch["id"]).json() == first
     receipt = client.get("/batches/" + batch["id"]).json()["files"]
+    assert {r["name"] for r in receipt} == {"a.txt", "b.txt", "c.txt", "bad.exe"}
+    assert sorted(r["status"] for r in receipt) == ["accepted"] * 3 + ["rejected"]
     assert len(receipt) == 4
     assert sum(bool(r["job_id"]) for r in receipt) == 3
     assert [r["name"] for r in receipt if r["error"]] == ["bad.exe"]
@@ -106,10 +127,11 @@ def test_US38_cancel(live, client, source, pdf):
         future = pool.submit(httpx.put, live + first, content=partial(), headers=headers, trust_env=False)
         assert started.wait(5)
         assert client.post(first + "/cancel").json()["status"] == "cancelled"
-        assert client.put(second, content=b"other").json()["job_id"]
+        assert client.post(first + "/cancel").json()["status"] == "cancelled"
+        assert httpx.put(live + second, content=b"other", headers=headers, trust_env=False).json()["job_id"]
         resume.set()
         assert future.result().json()["status"] == "cancelled"
-    assert len(list(db.STORAGE.iterdir())) == 1
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"other"]
     assert len(client.get(f"/sources/{source}/jobs").json()) == 1
 
 
@@ -199,3 +221,107 @@ def test_search_passages_and_states(live, upload, pdf):
         query.press("Enter")
         expect(status).to_have_text("Search failed. Service unavailable")
         browser.close()
+
+
+def test_US38_interrupted(live, client, source):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["cut.txt"]}).json()
+    path = "/uploads/" + receipt["files"][0]["id"]
+    host, port = live.removeprefix("http://").split(":")
+    with socket.create_connection((host, int(port)), timeout=5) as sock:
+        token = db.setting("KRYPTON_TOKEN")
+        sock.sendall((f"PUT {path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                      "Content-Length: 10\r\n\r\nabcde").encode())
+        sock.shutdown(socket.SHUT_WR)
+        sock.recv(1024)
+    deadline = time.monotonic() + 5
+    while client.get("/batches/" + receipt["id"]).json()["files"][0]["status"] != "cancelled":
+        assert time.monotonic() < deadline
+        time.sleep(.02)
+    assert not client.get(f"/sources/{source}/jobs").json()
+    assert not list(db.STORAGE.glob("*"))
+
+
+def test_US38_commit(client, source):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["race.txt"]}).json()
+    path = "/uploads/" + receipt["files"][0]["id"]
+    writing, cancelling = threading.Event(), threading.Event()
+
+    def boundary(session):
+        if session.info.get("snapshots") and not session.in_nested_transaction():
+            writing.set()
+            assert cancelling.wait(5)
+
+    def locked(connection, cursor, statement, *args):
+        if writing.is_set() and "FOR UPDATE OF receipts" in statement:
+            cancelling.set()
+
+    event.listen(Session, "before_commit", boundary)
+    event.listen(db.engine, "before_cursor_execute", locked)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            upload = pool.submit(client.put, path, content=b"complete")
+            assert writing.wait(5)
+            cancel = pool.submit(client.post, path + "/cancel")
+            saved = upload.result(10).json()
+            assert saved["status"] == "accepted"
+            assert cancel.result(10).json() == saved
+    finally:
+        event.remove(Session, "before_commit", boundary)
+        event.remove(db.engine, "before_cursor_execute", locked)
+    assert client.get("/batches/" + receipt["id"]).json()["files"] == [saved]
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"complete"]
+    assert len(client.get(f"/sources/{source}/jobs").json()) == 1
+
+
+def test_US38_write_failure(client, source, monkeypatch):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["disk.txt"]}).json()
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(storage, "save", fail)
+    row = client.put("/uploads/" + receipt["files"][0]["id"], content=b"bytes").json()
+    assert row["status"] == "rejected" and row["error"] and not row["job_id"]
+    assert client.get("/batches/" + receipt["id"]).json()["files"] == [row]
+    with db.Session() as session:
+        for table in (db.File, db.Version, db.Job, db.Unit):
+            assert session.scalar(select(func.count()).select_from(table)) == 0
+    assert not list(db.STORAGE.glob("*"))
+
+
+def test_US38_halfway_abort(live, client, source, pdf):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["stop.pdf", "keep.txt"]}).json()
+    paths = {item["name"]: "/uploads/" + item["id"] for item in receipt["files"]}
+    data = sized_pdf(pdf, 2_000_000)
+    headers = {"Authorization": "Bearer " + db.setting("KRYPTON_TOKEN")}
+    started, release = threading.Event(), threading.Event()
+
+    def second_body():
+        yield b"keep "
+        started.set()
+        assert release.wait(10)
+        yield b"this"
+
+    host, port = live.removeprefix("http://").split(":")
+    with ThreadPoolExecutor(1) as pool, socket.create_connection((host, int(port)), timeout=5) as sock:
+        second = pool.submit(httpx.put, live + paths["keep.txt"], content=second_body(),
+                             headers=headers, trust_env=False, timeout=15)
+        try:
+            assert started.wait(5)
+            sock.sendall((f"PUT {paths['stop.pdf']} HTTP/1.1\r\nHost: localhost\r\n"
+                          f"Authorization: {headers['Authorization']}\r\n"
+                          f"Content-Length: {len(data)}\r\n\r\n").encode())
+            sock.sendall(data[:len(data) // 2])
+            cancelled = httpx.post(live + paths["stop.pdf"] + "/cancel", headers=headers, trust_env=False)
+            assert cancelled.json()["status"] == "cancelled"
+            sock.shutdown(socket.SHUT_WR)
+            sock.recv(1024)
+        finally:
+            release.set()
+        assert second.result(10).json()["job_id"]
+    items = client.get("/batches/" + receipt["id"]).json()["files"]
+    assert {r["name"]: (r["status"], bool(r["job_id"])) for r in items} == {
+        "keep.txt": ("accepted", True), "stop.pdf": ("cancelled", False),
+    }
+    assert [j["name"] for j in client.get(f"/sources/{source}/jobs").json()] == ["keep.txt"]
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"keep this"]

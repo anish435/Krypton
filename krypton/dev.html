@@ -32,8 +32,12 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <form id="search" role="search">
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="semantic">Semantic</option></select>
 </form>
 <output id="search-status" role="status"></output>
+<button id="retry-search" hidden>Retry</button>
+<button id="saved" hidden>Open saved result</button>
+<div id="viewer" role="status"></div>
 <ol id="results"></ol>
 <button id="more" hidden>Load more</button>
 </section>
@@ -46,12 +50,15 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <section>
 <h2>Monitored folders</h2>
 <input id="folder" placeholder="Relative folder" aria-label="Relative folder">
+<input id="omit" placeholder="Initial exclusions, comma separated" aria-label="Initial exclusions">
 <button id="inspect">Preview folder</button>
 <button id="connect" disabled>Connect folder</button>
+<button id="dismiss" hidden>Close preview</button>
 <ul id="candidates"></ul>
 <div id="controls" hidden>
 <input id="exclude" placeholder="Excluded folders, comma separated" aria-label="Excluded folders">
 <button id="apply">Save exclusions</button>
+<span id="paused" hidden>Paused</span>
 <button id="pause">Pause</button>
 <button id="sync">Sync now</button>
 <button id="disconnect">Disconnect</button>
@@ -89,7 +96,11 @@ async function api(path, method = "GET", body, signal) {
   }
   const result = await fetch(path, {method, headers, body, signal});
   const data = await result.json();
-  if (!result.ok) throw Error(data.detail || "Request failed");
+  if (!result.ok) {
+    const error = Error(typeof data.detail === "string" ? data.detail : "Request failed");
+    error.status = result.status;
+    throw error;
+  }
   return data;
 }
 function handle(task) {
@@ -134,12 +145,63 @@ function locationLabel(hit) {
   return "";
 }
 
+const savedKey = "krypton.saved";
+let opening;
+
+function clearViewer() {
+  opening?.abort();
+  el("viewer").replaceChildren();
+}
+
+async function openResult(ref, match = "") {
+  clearViewer();
+  const request = new AbortController();
+  opening = request;
+  const viewer = el("viewer");
+  const url = "/units/" + encodeURIComponent(ref.unit_id) +
+    "?version_id=" + encodeURIComponent(ref.version_id);
+  try {
+    const hit = await api(url, "GET", undefined, request.signal);
+    if (request.signal.aborted) return;
+    const heading = document.createElement("strong");
+    heading.textContent = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
+    const passage = document.createElement("p");
+    const index = match ? hit.content.indexOf(match) : -1;
+    if (index >= 0) {
+      const mark = document.createElement("mark");
+      mark.textContent = match;
+      passage.append(hit.content.slice(0, index), mark, hit.content.slice(index + match.length));
+    } else {
+      passage.textContent = hit.content;
+    }
+    viewer.append(heading, passage);
+
+  } catch (error) {
+    if (request.signal.aborted) return;
+    viewer.textContent = error.status === 404
+      ? "Source missing or version unavailable. " : "Could not open result. " + error.message;
+    action(viewer, "New search", () => el("query").focus());
+  }
+  viewer.scrollIntoView({block: "nearest"});
+}
+
+el("saved").hidden = !localStorage.getItem(savedKey);
+el("saved").onclick = handle(() => openResult(JSON.parse(localStorage.getItem(savedKey))));
 function showPassage(hit) {
   const label = [hit.filename, locationLabel(hit), hit.source].filter(Boolean).join(" · ");
   const item = row("results", label);
   const passage = document.createElement("p");
   passage.textContent = hit.content;
+  item.dataset.unit = hit.unit_id;
   item.append(passage);
+  const ref = {unit_id: hit.unit_id, version_id: hit.version_id};
+  const match = phrase;
+  action(item, "Open", () => openResult(ref, match));
+  action(item, "Save", () => {
+    localStorage.setItem(savedKey, JSON.stringify(ref));
+    el("saved").hidden = false;
+    el("search-status").textContent = "Result saved on this device.";
+  });
 }
 
 async function search() {
@@ -152,7 +214,8 @@ async function search() {
   more.hidden = true;
   status.classList.remove("error");
   status.textContent = "Searching…";
-  const params = new URLSearchParams({exact: phrase, offset, limit: pageSize + 1});
+  el("retry-search").hidden = true;
+  const params = new URLSearchParams({[el("mode").value]: phrase, offset, limit: pageSize + 1});
   try {
     const hits = await api("/units?" + params, "GET", undefined, request.signal);
     if (request.signal.aborted) return;
@@ -166,14 +229,13 @@ async function search() {
     if (request.signal.aborted) return;
     status.classList.add("error");
     status.textContent = "Search failed. " + (error.message || "Check the connection and try again.");
-    more.hidden = !offset;
+    el("retry-search").hidden = false;
   }
 }
 
 el("search").onsubmit = event => {
   event.preventDefault();
-  searchRequest?.abort();
-  el("results").replaceChildren();
+  resetResults();
   el("more").hidden = true;
   phrase = el("query").value.trim();
   if (!phrase) {
@@ -182,7 +244,18 @@ el("search").onsubmit = event => {
   }
   search();
 };
-el("more").onclick = search;
+function resetResults() {
+  searchRequest?.abort();
+  clearViewer();
+  el("results").replaceChildren();
+  el("search-status").textContent = "";
+  el("more").hidden = el("retry-search").hidden = true;
+}
+el("mode").onchange = () => {
+  resetResults();
+  if (el("query").value.trim()) el("search").requestSubmit();
+};
+el("more").onclick = el("retry-search").onclick = search;
 
 async function sources(current) {
   const list = destinations = await api("/sources");
@@ -256,6 +329,7 @@ async function refresh() {
   const source = el("sources").value;
   const current = destinations.find(src => src.id === source);
   el("controls").hidden = !current?.folder;
+  el("paused").hidden = !current?.paused;
   el("pause").textContent = current?.paused ? "Resume" : "Pause";
   el("exclude").value = current?.exclusions?.join(", ") || "";
   const jobs = source ? await api("/sources/" + source + "/jobs") : [];
@@ -271,28 +345,46 @@ async function refresh() {
   }
 }
 el("sources").onchange = el("refresh").onclick = handle(refresh);
-el("folder").oninput = () => {
+const exclusionsFor = id => el(id).value.split(",").map(s => s.trim()).filter(Boolean);
+let previewRequest;
+el("dismiss").onclick = el("omit").oninput = el("folder").oninput = () => {
+  previewRequest?.abort();
+  el("dismiss").hidden = true;
   el("connect").disabled = true;
   el("candidates").replaceChildren();
 };
 el("inspect").onclick = handle(async () => {
   const folder = el("folder").value;
-  const result = await api("/folders/preview?folder=" + encodeURIComponent(folder));
-  if (folder !== el("folder").value) return;
+  const params = new URLSearchParams({folder});
+  for (const name of exclusionsFor("omit")) params.append("exclusions", name);
+  previewRequest?.abort();
+  const request = new AbortController();
+  previewRequest = request;
+  let result;
+  try {
+    result = await api("/folders/preview?" + params, "GET", undefined, request.signal);
+  } catch (error) {
+    if (request.signal.aborted) return;
+    throw error;
+  }
+  if (request.signal.aborted) return;
   el("candidates").replaceChildren();
   for (const name of result.candidates) row("candidates", name);
   for (const skip of result.skipped) row("candidates", skip.name + " · " + skip.reason);
+  el("dismiss").hidden = false;
   el("connect").disabled = false;
 });
 el("connect").onclick = handle(async () => {
-  const result = await api("/folders", "POST", {folder: el("folder").value, name: el("label").value});
-  el("connect").disabled = true;
+  const result = await api("/folders", "POST", {
+    folder: el("folder").value, name: el("label").value, exclusions: exclusionsFor("omit")
+  });
+  el("dismiss").click();
   await sources(result.id);
   el("message").textContent = result.scan.error || result.scan.state;
 });
 const monitor = () => "/sources/" + el("sources").value + "/monitor";
 el("apply").onclick = handle(async () => {
-  const exclusions = el("exclude").value.split(",").map(s => s.trim()).filter(Boolean);
+  const exclusions = exclusionsFor("exclude");
   await api(monitor(), "PATCH", {exclusions});
   await sources(el("sources").value);
 });
@@ -302,12 +394,14 @@ el("pause").onclick = handle(async () => {
 });
 el("sync").onclick = handle(async () => {
   const result = await api("/sources/" + el("sources").value + "/sync", "POST");
+  resetResults();
   el("message").textContent = result.error || result.state;
   await refresh();
 });
 el("disconnect").onclick = handle(async () => {
   if (confirm("Disconnect this folder and hide its results?")) {
     await api(monitor() + "?confirm=true", "DELETE");
+    resetResults();
     await sources();
   }
 });

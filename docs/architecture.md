@@ -26,8 +26,18 @@ The publication boundary is a transaction. A consumer may read only units of a c
 
 ## Integration contracts
 
-- **Part 2** consumes published units with workspace, source, file, version and unit IDs, filename, type, content, representation and location. A PDF page is physical and one-based. Character ranges are zero-based, half-open Unicode code point offsets in the decoded text or extracted document stream. Video times are seconds, with start inclusive and end exclusive. Search ranking and semantic retrieval belong to Part 2. The development exact-match adapter checks visibility and location.
+- **Part 2** consumes published units with workspace, source, file, version and unit IDs, filename, type, content, representation and location. A PDF page is physical and one-based. Character ranges are zero-based, half-open Unicode code point offsets in the decoded text or extracted document stream. Video times are seconds, with start inclusive and end exclusive. Search ranking and semantic retrieval belong to Part 2. The local E1 adapter checks visibility and location for both literal and optional semantic text queries.
 - **Part 3** owns authentication and the production UI. The local API uses a single configured workspace and a private bearer token. Every request checks scope before looking up content. A missing or superseded reference returns an unavailable response. The development interface is for loopback use.
 - **Part 4** can run workers against the PostgreSQL queue. A job moves from queued to processing to ready or failed. A queued job can be cancelled. A failed job can be retried with a new attempt. An abandoned attempt can be reclaimed after its lease expires. PostgreSQL row locks serialize retries and publication. A worker must never publish using an expired or superseded claim.
 
 These are proposed contracts for integration. US08 depends on US04, US13 on US05 and both search modes, US14 on US05, and US53 on US16. Contract checks cover the local boundaries until the other teams connect their services.
+
+## E1 consistency boundaries
+
+Batch uploads receive bytes before taking the receipt lock. A cancellation that wins the lock prevents job creation. A cancellation after publication of the receipt returns the committed outcome. Transfer database work runs off the ASGI event loop. The submission savepoint lets a storage exception produce a durable rejection. Rollback discards new snapshots from the failed submission or scan. A process killed between writing bytes and committing can still leave unreachable files.
+
+The initial exclusions are validated and saved with the source before its first scan. A transaction advisory lock prevents overlapping scheduled and manual scans. The source row serializes pause and disconnect against reconciliation. A failed listing never reaches removal. Only a complete inventory can mark a file removed.
+
+Exact and semantic search share `service.published()`. The optional local Potion model embeds current text in batches of 128 on CPU. Cosine scores at least 0.20 qualify, with unit UUID breaking ties. The threshold is a local fixture choice. The API rechecks selected IDs against the publication predicate after inference. Concurrent changes can shorten a page. Only model state is cached. Each query scans eligible text, so cost grows with collection size.
+
+Save stores one unit/version UUID pair in browser local storage. Open resolves both under the current bearer token and workspace. A missing or superseded result clears the passage and offers a new search. Previously displayed text can remain on screen until refresh or another search after an external scan. Reopening always checks the server. Unit responses request private, no-store caching.
