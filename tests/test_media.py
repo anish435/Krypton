@@ -1,4 +1,5 @@
 import subprocess
+from hashlib import sha256
 from io import BytesIO
 from uuid import UUID
 
@@ -84,10 +85,14 @@ def test_US53_orientation(client, upload):
         upload(name, data.getvalue())
         worker.run_once()
         hit = next(r for r in client.get("/units").json() if r["filename"] == name)
-        assert storage.path(UUID(hit["version_id"])).read_bytes() == data.getvalue()
+        original = storage.path(UUID(hit["version_id"])).read_bytes()
+        assert sha256(original).digest() == sha256(data.getvalue()).digest()
         thumb = thumbnail(client, hit)
         assert thumb.size == (100, 200)
         assert thumb.getpixel((90 if orientation else 10, 10))[0] > 200
+        assert thumb.getpixel((10 if orientation else 90, 10))[2] > 200
+        assert thumb.getpixel((10, 190))[2] > 200
+        assert not thumb.getexif().get(274)
 
 
 def make_video(tmp_path, duration, audio=False):
