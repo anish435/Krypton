@@ -1,7 +1,9 @@
 """E1 acceptance examples against the local ingestion API."""
+from collections import Counter
+import random
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from krypton import db, worker
 
@@ -37,6 +39,7 @@ def test_US33_US34_identity(client):
         client.post("/sources", json={"name": name}).json()["id"]
         for name in ("Networks", "Systems")
     ]
+
     def names():
         return sorted(row["name"] for row in client.get("/sources").json())
 
@@ -51,3 +54,45 @@ def test_US33_US34_identity(client):
     ref = f"/units/{hit['unit_id']}?version_id={hit['version_id']}"
     assert client.patch("/sources/" + networks, json={"name": "Networks II"}).is_success
     assert client.get(ref).json() == {**hit, "source": "Networks II"}
+
+
+def test_E1_model(client, tmp_path, monkeypatch):
+    seed = 431213
+    generator = random.Random(seed)
+    root = tmp_path / "approved"
+    root.mkdir()
+    monkeypatch.setenv("KRYPTON_FOLDER_ROOT", str(root))
+    source = "/sources/" + client.post("/folders", json={"folder": ".", "name": "Seed"}).json()["id"]
+    files = {}
+    counts = Counter()
+    total = 0
+    for step in range(100):
+        action = generator.choice(["add", "edit", "delete", "move", "reuse", "rescan"]) if files else "add"
+        counts[action] += 1
+        name = generator.choice(sorted(files)) if files else None
+        new = f"file-{step}.txt"
+        if action == "delete":
+            (root / name).unlink()
+            del files[name]
+        if action in ("move", "reuse"):
+            (root / name).rename(root / new)
+            files[new] = files.pop(name)
+        changed = action in ("add", "edit", "reuse")
+        if changed:
+            target = new if action == "add" else name
+            files[target] = f"visible-{step:03d}"
+            (root / target).write_text(files[target])
+            total += 1
+        scan = client.post(source + "/sync").json()
+        context = (seed, step, action)
+        assert scan["state"] == "complete" and len(scan["jobs"]) == int(changed), context
+        if changed:
+            worker.process(*worker.claim())
+        jobs = client.get(source + "/jobs").json()
+        assert sorted(j["name"] for j in jobs) == sorted(files), context
+        assert all(j["state"] == "ready" for j in jobs), context
+        with db.Session() as session:
+            assert session.scalar(select(func.count()).select_from(db.Job)) == total, context
+        hits = client.get("/units?exact=visible-").json()
+        assert sorted((h["filename"], h["content"]) for h in hits) == sorted(files.items()), context
+    print(seed, dict(counts), total, "jobs")

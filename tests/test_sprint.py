@@ -287,3 +287,41 @@ def test_US38_write_failure(client, source, monkeypatch):
         for table in (db.File, db.Version, db.Job, db.Unit):
             assert session.scalar(select(func.count()).select_from(table)) == 0
     assert not list(db.STORAGE.glob("*"))
+
+
+def test_US38_halfway_abort(live, client, source, pdf):
+    receipt = client.post(f"/sources/{source}/batches", json={"names": ["stop.pdf", "keep.txt"]}).json()
+    paths = {item["name"]: "/uploads/" + item["id"] for item in receipt["files"]}
+    data = sized_pdf(pdf, 2_000_000)
+    headers = {"Authorization": "Bearer " + db.setting("KRYPTON_TOKEN")}
+    started, release = threading.Event(), threading.Event()
+
+    def second_body():
+        yield b"keep "
+        started.set()
+        assert release.wait(10)
+        yield b"this"
+
+    host, port = live.removeprefix("http://").split(":")
+    with ThreadPoolExecutor(1) as pool, socket.create_connection((host, int(port)), timeout=5) as sock:
+        second = pool.submit(httpx.put, live + paths["keep.txt"], content=second_body(),
+                             headers=headers, trust_env=False, timeout=15)
+        try:
+            assert started.wait(5)
+            sock.sendall((f"PUT {paths['stop.pdf']} HTTP/1.1\r\nHost: localhost\r\n"
+                          f"Authorization: {headers['Authorization']}\r\n"
+                          f"Content-Length: {len(data)}\r\n\r\n").encode())
+            sock.sendall(data[:len(data) // 2])
+            cancelled = httpx.post(live + paths["stop.pdf"] + "/cancel", headers=headers, trust_env=False)
+            assert cancelled.json()["status"] == "cancelled"
+            sock.shutdown(socket.SHUT_WR)
+            sock.recv(1024)
+        finally:
+            release.set()
+        assert second.result(10).json()["job_id"]
+    items = client.get("/batches/" + receipt["id"]).json()["files"]
+    assert {r["name"]: (r["status"], bool(r["job_id"])) for r in items} == {
+        "keep.txt": ("accepted", True), "stop.pdf": ("cancelled", False),
+    }
+    assert [j["name"] for j in client.get(f"/sources/{source}/jobs").json()] == ["keep.txt"]
+    assert [p.read_bytes() for p in db.STORAGE.iterdir()] == [b"keep this"]

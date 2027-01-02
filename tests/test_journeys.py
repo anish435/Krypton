@@ -203,3 +203,35 @@ def test_US40_US41_US42_US44_controls(approved, address, page):
             assert session.query(db.Scan).count() == count
         assert (public / "a.txt").read_bytes() == b"visible public"
         assert (private / "b.txt").read_bytes() == b"visible draft"
+
+
+def test_US33_US34_saved_label(address, page):
+    with server(address) as api:
+        login(page, address)
+        for name in ("Systems", "Networks"):
+            page.fill("#label", name)
+            page.click("#create")
+            expect(page.locator("#label")).to_have_value("")
+        options = page.locator("#sources option")
+        assert sorted(options.all_text_contents()) == ["Networks", "Systems"]
+        page.fill("#label", "   ")
+        page.click("#create")
+        expect(page.locator("#message")).to_contain_text("Invalid source name")
+        expect(options).to_have_count(2)
+        page.select_option("#sources", label="Systems")
+        page.fill("#label", "Networks")
+        page.click("#rename")
+        expect(page.locator("#message")).to_contain_text("already exists")
+        assert sorted(options.all_text_contents()) == ["Networks", "Systems"]
+        page.select_option("#sources", label="Networks")
+        source = page.input_value("#sources")
+        assert api.put(f"/sources/{source}/files?name=notes.txt", content=b"protocol").is_success
+        process_one()
+        search(page, "protocol")
+        page.get_by_role("button", name="Save", exact=True).click()
+        page.fill("#label", "Networks II")
+        page.click("#rename")
+        expect(page.locator("#label")).to_have_value("")
+        page.click("#saved")
+        expect(page.locator("#viewer")).to_contain_text("Networks II")
+        expect(page.locator("#viewer")).to_contain_text("protocol")

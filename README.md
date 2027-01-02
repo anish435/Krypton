@@ -60,6 +60,8 @@ The database check uses SQLAlchemy and psycopg to apply Alembic operations to a 
 Keep credentials, model files, uploads and local data outside version control. Commit and push each completed milestone with a short descriptive message.
 ## Part 1 local ingestion
 
+The complete test suite requires a local minishlab/potion-multilingual-128M snapshot containing `tokenizer.json` and `onnx/model.onnx`. Set `KRYPTON_EMBEDDINGS` to its directory before running the suite or starting the API for semantic search. See [E1 verification](docs/e1.md) for the tested revision and commands. Exact search works independently.
+
 Start the services above. Add a private token to the existing .env once using PowerShell 7. Keep the existing database password. See .env.example for optional settings.
 
 ```powershell
@@ -98,7 +100,9 @@ See [architecture](docs/architecture.md), [traceability](docs/traceability.md) a
 
 With the API and worker running, open http://127.0.0.1:8000 and enter the local token. Create a source, preview files, remove unwanted items, then upload. The batch ID reopens the receipt. Refresh jobs to see current states and use the queued or failed job controls. The browser test needs installed Google Chrome and Playwright from the pinned requirements.
 
-Use **Search indexed content** to find an exact, case-sensitive phrase across all ready sources. Results show the passage, filename, source and available location. Use **Load more** for additional matches.
+Use **Search indexed content** to find an exact, case-sensitive phrase across all ready sources. Results show the passage, filename, source and available location. Use **Load more** for additional matches. **Semantic** searches indexed text with the configured local model. **Save** keeps one result reference in the browser. **Open saved result** retrieves its current passage or indicates that the source or version is missing.
+
+Use `GET /units?semantic=sliding%20window` or `GET /units?exact=sliding%20window`. Supply one nonblank phrase, up to 500 characters. Both modes support optional `source_id`, `kind`, `offset` and `limit`. Omitting both phrases lists ready units. An unavailable model returns 503 for semantic queries. The client can switch to Exact with the same text.
 
 The upload cap defaults to 10 MiB per file and passages default to 100 words. Set KRYPTON_LIMIT_BYTES and KRYPTON_CHUNK_WORDS in the environment of both processes to change them. Batch transfers are bounded in memory and use separate requests. A cancelled transfer cannot create a job. Use PUT /jobs/{id}/replacement with raw bytes for an unlocked replacement.
 
@@ -106,7 +110,7 @@ The upload cap defaults to 10 MiB per file and passages default to 100 words. Se
 
 Set KRYPTON_FOLDER_ROOT to a dedicated absolute directory approved for indexing. Use the same setting for the API and worker. The connector is disabled without it. Enter a relative folder or . in the development page, preview, then connect using the source name above. The worker scans active folders every 60 seconds by default. Change KRYPTON_SCAN_SECONDS to adjust the interval. Manual sync runs immediately and reports a concurrent scan as scanning.
 
-Use GET /folders/preview?folder=notes before POST /folders with a name and relative folder. PATCH /sources/{id}/monitor sets paused or exclusions. POST /sources/{id}/sync starts a scan. DELETE /sources/{id}/monitor?confirm=true disconnects a source. File snapshots stay in local storage. The connector detects a rename only with a unique filesystem identity and matching digest. Ambiguous moves are treated as new files. Failed scans keep the last complete inventory.
+Use GET /folders/preview?folder=notes before POST /folders with a name and relative folder. For initial exclusions, repeat the exclusions query parameter in the preview and supply the same relative paths as an exclusions array when connecting. PATCH /sources/{id}/monitor sets paused or exclusions. POST /sources/{id}/sync starts a scan. DELETE /sources/{id}/monitor?confirm=true disconnects a source. File snapshots stay in local storage. The connector detects a rename only with a unique filesystem identity and matching digest. Ambiguous moves are treated as new files. Failed scans keep the last complete inventory.
 
 ## Document and media processing
 
@@ -125,6 +129,6 @@ Videos use ten-second intervals with a representative frame at each midpoint. A 
 
 ## Limits and integration status
 
-The local interface uses a single workspace and bearer token. It is intended for a trusted loopback environment. The team must integrate account authorization, the production frontend, ranking, semantic and visual retrieval, and shared worker orchestration. The exact-match adapter is case-sensitive. Thumbnail frames are inputs for the visual engine. They do not provide semantic search or scene-cut detection.
+The local interface uses a single workspace and bearer token. It is intended for a trusted loopback environment. The team must integrate account authorization, the production frontend, production ranking, semantic and visual retrieval, and shared worker orchestration. The exact-match adapter is case-sensitive. Thumbnail frames are inputs for the visual engine. They do not provide semantic search or scene-cut detection.
 
 The default 10 MiB upload cap also applies to monitored files. Large videos may need a higher configured cap or multiple attempts. Speech is English-only and words across interval boundaries can be missed. DOCX extraction covers body paragraphs, not tables or headers. The connector assumes a trusted local root and excludes links. The system retains old snapshots and derived files on disk. Storage reclamation and production access control remain pending.

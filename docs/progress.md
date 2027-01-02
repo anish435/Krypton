@@ -29,3 +29,7 @@ The first media run found a stale attempt decoding after replacement and transcr
 The silent 120-second fixture yielded 12 visual units. The phrase at second 42 appeared in the 40–50 second segment. After interruption at checkpoint four, only the six remaining intervals were decoded. Replacing the video discarded its old checkpoints. The OCR fixture returned token bucket on page 3, and the DOCX hit had the heading path Lab B / Results.
 
 Run the README setup, demo and full suite. The next milestone is team integration. US08, US13, US14 and US53 need the other workstreams for end-to-end verification. The team must still review the change, run shared-build CI and attach evidence in OpenProject. AI assistance was used for implementation and tests. Verification used a local PostgreSQL instance, real HTTP requests, Chrome, the native extraction tools and local model inference.
+
+## E1 follow-up
+
+The [scenario matrix and verification report](e1.md) supersede earlier E1 counts. The local baseline passed 48 tests. The final suite passed 74, including the local semantic and saved-result deletion checks. All 36 E1 scenarios passed. Full prerequisite verification and team acceptance remain open.
