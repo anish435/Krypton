@@ -5,7 +5,7 @@ import subprocess
 import sys
 import time
 
-from sqlalchemy import func, select
+from sqlalchemy import event, func, select
 
 import pytest
 
@@ -342,3 +342,83 @@ def test_US12_US13_late_publication(client, root, connect):
         with db.Session() as session:
             assert session.scalar(select(func.count()).select_from(db.Unit)) == 0
         assert not client.get("/units").json()
+
+
+def test_US41_paused_add(client, root, connect):
+    (root / "old.txt").write_text("existing")
+    source = connect()
+    client.patch(source + "/monitor", json={"paused": True})
+    (root / "new.txt").write_text("new")
+    sync.scheduled()
+    assert [j["name"] for j in client.get(source + "/jobs").json()] == ["old.txt"]
+    client.patch(source + "/monitor", json={"paused": False})
+    sync.scheduled()
+    sync.scheduled()
+    assert sorted(j["name"] for j in client.get(source + "/jobs").json()) == ["new.txt", "old.txt"]
+
+
+def test_US40_nested_and_escape(client, root, tmp_path):
+    nested = root / "Course" / "Drafts"
+    nested.mkdir(parents=True)
+    (nested / "private.txt").write_text("private")
+    (root / "Course" / "public.txt").write_text("public")
+    outside = tmp_path / "external"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside")
+    link = root / "escape"
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(outside), str(link))
+    else:
+        link.symlink_to(outside, target_is_directory=True)
+    assert client.get("/folders/preview?folder=escape").status_code == 403
+    for bad in ("../external", ".. /external", "C:folder", "//server/share"):
+        assert client.get("/folders/preview", params={"folder": bad}).status_code == 422
+    result = client.get("/folders/preview", params={"folder": ".", "exclusions": "Course/Drafts"})
+    assert result.json()["candidates"] == ["Course/public.txt"]
+    invalid = {"name": "Bad", "folder": ".", "exclusions": ["../external"]}
+    assert client.post("/folders", json=invalid).status_code == 422
+    assert not client.get("/sources").json()
+
+
+@pytest.mark.parametrize("action", ["pause", "disconnect"])
+def test_US42_scan_control_race(client, root, connect, action):
+    source = connect()
+    (root / "discovered.txt").write_text("first")
+    scanning, competing, release = Event(), Event(), Event()
+
+    def barrier(connection, cursor, statement, *args):
+        if "INSERT INTO scans" in statement and not scanning.is_set():
+            scanning.set()
+            assert release.wait(10)
+        elif scanning.is_set() and "FOR UPDATE" in statement and "FROM sources" in statement:
+            competing.set()
+
+    event.listen(db.engine, "before_cursor_execute", barrier)
+    try:
+        with ThreadPoolExecutor(2) as pool:
+            scheduled = pool.submit(sync.scheduled)
+            try:
+                assert scanning.wait(5)
+                assert client.post(source + "/sync").json() == {"state": "scanning"}
+                if action == "pause":
+                    control = pool.submit(client.patch, source + "/monitor", json={"paused": True})
+                else:
+                    control = pool.submit(client.delete, source + "/monitor?confirm=true")
+                assert competing.wait(5)
+                assert not control.done()
+            finally:
+                release.set()
+            scheduled.result(10)
+            assert control.result(10).is_success
+    finally:
+        event.remove(db.engine, "before_cursor_execute", barrier)
+    (root / "later.txt").write_text("second")
+    sync.scheduled()
+    with db.Session() as session:
+        assert session.query(db.Scan).count() == 2
+        assert session.query(db.Job).count() == 1
+    if action == "pause":
+        assert client.post(source + "/sync").json()["state"] == "paused"
+    else:
+        assert client.post(source + "/sync").status_code == 404

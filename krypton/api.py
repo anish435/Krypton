@@ -260,6 +260,7 @@ def complete_transfer(upload_id: UUID, data: bytes, error: str | None = None):
 
 class FolderInput(SourceInput):
     folder: str
+    exclusions: list[str] = Field(default_factory=list)
 
 
 class FolderSettings(BaseModel):
@@ -268,14 +269,15 @@ class FolderSettings(BaseModel):
 
 
 @router.get("/folders/preview")
-def preview(folder: str):
-    return sync.preview(folder)
+def preview(folder: str, exclusions: list[str] = Query(default_factory=list)):
+    return sync.preview(folder, exclusions)
 
 
 @router.post("/folders", status_code=201)
 def connect(body: FolderInput):
-    sync.preview(body.folder)
-    item = service.create_source(body.name, body.folder)
+    exclusions = [sync.relative(value).as_posix() for value in body.exclusions]
+    sync.preview(body.folder, exclusions)
+    item = service.create_source(body.name, body.folder, exclusions)
     return {"id": item.id, "scan": sync.scan(item.id)}
 
 

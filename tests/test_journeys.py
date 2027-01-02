@@ -9,7 +9,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from krypton import db
+from krypton import db, sync
 
 
 @pytest.fixture
@@ -152,3 +152,54 @@ def test_US13_restart(approved, address, page):
         expect(page.locator("#results li")).to_have_count(1)
         page.get_by_role("button", name="Open", exact=True).click()
         expect(page.locator("#viewer")).to_contain_text("survive.txt")
+
+
+def test_US40_US41_US42_US44_controls(approved, address, page):
+    public, private = approved / "Public", approved / "Drafts"
+    public.mkdir()
+    private.mkdir()
+    (public / "a.txt").write_bytes(b"visible public")
+    (private / "b.txt").write_bytes(b"visible draft")
+    with server(address) as api:
+        login(page, address)
+        page.fill("#label", "Networks")
+        page.fill("#folder", ".")
+        page.fill("#omit", "Drafts")
+        page.click("#inspect")
+        expect(page.locator("#candidates li")).to_have_count(1)
+        page.click("#connect")
+        expect(page.locator("#jobs")).to_contain_text("Public/a.txt")
+        source = "/sources/" + api.get("/sources").json()[0]["id"]
+        assert [j["name"] for j in api.get(source + "/jobs").json()] == ["Public/a.txt"]
+        process_one()
+        page.click("#pause")
+        expect(page.locator("#paused")).to_be_visible()
+        page.fill("#exclude", "")
+        with page.expect_response("**/monitor"):
+            page.click("#apply")
+        sync.scheduled()
+        assert len(api.get(source + "/jobs").json()) == 1
+        page.click("#pause")
+        expect(page.locator("#paused")).to_be_hidden()
+        page.click("#sync")
+        expect(page.locator("#jobs")).to_contain_text("Drafts/b.txt")
+        assert api.post(source + "/sync").json()["jobs"] == []
+        process_one()
+        search(page, "visible")
+        expect(page.locator("#results li")).to_have_count(2)
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        page.click("#disconnect")
+        assert len(api.get("/units").json()) == 2
+        assert len(api.get("/sources").json()) == 1
+        page.once("dialog", lambda dialog: dialog.accept())
+        page.click("#disconnect")
+        expect(page.locator("#controls")).to_be_hidden()
+        expect(page.locator("#results li")).to_have_count(0)
+        assert api.get("/units").json() == api.get("/sources").json() == []
+        with db.Session() as session:
+            count = session.query(db.Scan).count()
+        sync.scheduled()
+        with db.Session() as session:
+            assert session.query(db.Scan).count() == count
+        assert (public / "a.txt").read_bytes() == b"visible public"
+        assert (private / "b.txt").read_bytes() == b"visible draft"

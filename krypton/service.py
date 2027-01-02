@@ -24,10 +24,12 @@ def label(name: str) -> str:
     return name.strip()
 
 
-def create_source(name: str, folder: str | None = None) -> Source:
+def create_source(name: str, folder: str | None = None,
+                  exclusions: list[str] | None = None) -> Source:
     try:
         with db.Session.begin() as session:
-            item = Source(name=label(name), workspace=db.WORKSPACE, folder=folder)
+            item = Source(name=label(name), workspace=db.WORKSPACE, folder=folder,
+                          exclusions=exclusions or [])
             session.add(item)
         return item
     except IntegrityError:

@@ -17,6 +17,7 @@ from .db import File, Scan, Segment, Source, Version
 def relative(value: str) -> Path:
     path = Path(value)
     if (not value.strip() or path.is_absolute() or PureWindowsPath(value).anchor
+            or any(part.endswith((" ", ".")) for part in path.parts)
             or ".." in path.parts or ":" in value or "\0" in value):
         raise HTTPException(422, "Use a relative folder within the approved root")
     return path
@@ -86,9 +87,9 @@ def raise_error(error: OSError) -> None:
     raise error
 
 
-def preview(value: str) -> dict:
+def preview(value: str, exclusions: list[str] | None = None) -> dict:
     try:
-        entries, skipped = list_entries(folder(value), [])
+        entries, skipped = list_entries(folder(value), exclusions or [])
     except OSError:
         raise HTTPException(422, "Folder unavailable") from None
     return {"candidates": [entry.name for entry in entries], "skipped": skipped}

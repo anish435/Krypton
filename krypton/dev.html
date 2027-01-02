@@ -50,6 +50,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <section>
 <h2>Monitored folders</h2>
 <input id="folder" placeholder="Relative folder" aria-label="Relative folder">
+<input id="omit" placeholder="Initial exclusions, comma separated" aria-label="Initial exclusions">
 <button id="inspect">Preview folder</button>
 <button id="connect" disabled>Connect folder</button>
 <button id="dismiss" hidden>Close preview</button>
@@ -57,6 +58,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <div id="controls" hidden>
 <input id="exclude" placeholder="Excluded folders, comma separated" aria-label="Excluded folders">
 <button id="apply">Save exclusions</button>
+<span id="paused" hidden>Paused</span>
 <button id="pause">Pause</button>
 <button id="sync">Sync now</button>
 <button id="disconnect">Disconnect</button>
@@ -327,6 +329,7 @@ async function refresh() {
   const source = el("sources").value;
   const current = destinations.find(src => src.id === source);
   el("controls").hidden = !current?.folder;
+  el("paused").hidden = !current?.paused;
   el("pause").textContent = current?.paused ? "Resume" : "Pause";
   el("exclude").value = current?.exclusions?.join(", ") || "";
   const jobs = source ? await api("/sources/" + source + "/jobs") : [];
@@ -342,15 +345,29 @@ async function refresh() {
   }
 }
 el("sources").onchange = el("refresh").onclick = handle(refresh);
-el("dismiss").onclick = el("folder").oninput = () => {
+const exclusionsFor = id => el(id).value.split(",").map(s => s.trim()).filter(Boolean);
+let previewRequest;
+el("dismiss").onclick = el("omit").oninput = el("folder").oninput = () => {
+  previewRequest?.abort();
   el("dismiss").hidden = true;
   el("connect").disabled = true;
   el("candidates").replaceChildren();
 };
 el("inspect").onclick = handle(async () => {
   const folder = el("folder").value;
-  const result = await api("/folders/preview?folder=" + encodeURIComponent(folder));
-  if (folder !== el("folder").value) return;
+  const params = new URLSearchParams({folder});
+  for (const name of exclusionsFor("omit")) params.append("exclusions", name);
+  previewRequest?.abort();
+  const request = new AbortController();
+  previewRequest = request;
+  let result;
+  try {
+    result = await api("/folders/preview?" + params, "GET", undefined, request.signal);
+  } catch (error) {
+    if (request.signal.aborted) return;
+    throw error;
+  }
+  if (request.signal.aborted) return;
   el("candidates").replaceChildren();
   for (const name of result.candidates) row("candidates", name);
   for (const skip of result.skipped) row("candidates", skip.name + " · " + skip.reason);
@@ -358,14 +375,16 @@ el("inspect").onclick = handle(async () => {
   el("connect").disabled = false;
 });
 el("connect").onclick = handle(async () => {
-  const result = await api("/folders", "POST", {folder: el("folder").value, name: el("label").value});
+  const result = await api("/folders", "POST", {
+    folder: el("folder").value, name: el("label").value, exclusions: exclusionsFor("omit")
+  });
   el("dismiss").click();
   await sources(result.id);
   el("message").textContent = result.scan.error || result.scan.state;
 });
 const monitor = () => "/sources/" + el("sources").value + "/monitor";
 el("apply").onclick = handle(async () => {
-  const exclusions = el("exclude").value.split(",").map(s => s.trim()).filter(Boolean);
+  const exclusions = exclusionsFor("exclude");
   await api(monitor(), "PATCH", {exclusions});
   await sources(el("sources").value);
 });
