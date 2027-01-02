@@ -234,6 +234,7 @@ def test_search_passages_and_states(live, upload, pdf):
         expect(status).to_contain_text("No matching passages")
         expect(results.locator("li")).to_have_count(0)
 
+        query.fill("sliding window")
         page.route("**/units?*", lambda route: route.fulfill(
             status=503, json={"detail": "Service unavailable"}
         ))
@@ -242,7 +243,8 @@ def test_search_passages_and_states(live, upload, pdf):
         expect(page.locator("#retry-search")).to_be_visible()
         page.unroute("**/units?*")
         page.click("#retry-search")
-        expect(status).to_contain_text("No matching passages")
+        expect(results.locator("li")).to_have_count(2)
+        expect(query).to_have_value("sliding window")
         browser.close()
 
 

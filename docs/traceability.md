@@ -4,6 +4,8 @@
 
 [E2 scenario evidence](e2.md) records the original scenarios, prerequisites and verification status.
 
+[E3 scenario evidence](e3.md) records prerequisites and verification status.
+
 Each scenario tag is prefixed by its story ID. Local contract checks do not certify external workstreams.
 
 | Story | Prerequisites | Criterion | Scenarios | Implementation | Tests | Status |
@@ -72,3 +74,9 @@ Each scenario tag is prefixed by its story ID. Local contract checks do not cert
 | US52 · Preserve document heading paths | US14 | AC2 · Given the document starts with an unheaded introduction, when the introduction is indexed, then it retains its original offset and has no invented parent heading. | S02 | extract, api, storage | test_media.py::test_US14_US52_docx + test_journeys.py::test_US14_heading | [x] Local · prerequisite US14 pending |
 | US53 · Correct image orientation | US16 | AC1 · Given a portrait photo stores a 90-degree orientation flag, when I open its indexed thumbnail, then the subject is upright and the original bytes are unchanged. | S01 | extract, api, storage | test_media.py::test_US53_orientation (SHA-256 and thumbnail pixels) | [ ] Contract · US16 pending |
 | US53 · Correct image orientation | US16 | AC2 · Given an already upright image has no rotation flag, when its thumbnail is generated, then the thumbnail keeps its original orientation. | S02 | extract, api, storage | test_media.py::test_US53_orientation (SHA-256 and thumbnail pixels) | [ ] Contract · US16 pending |
+| US04 · Search the contents of files | US03 | AC1 · Searching for “sliding window” returns the ready file containing it, with a snippet. A file named sliding-window with unrelated text is excluded from exact content matches. | S01 | api.py, dev.html | test_journeys.py::test_US08_exact_restart | [x] Local |
+| US04 · Search the contents of files | US03 | AC2 · An absent phrase gives a clear empty state. A service failure gives a retry action and never appears as zero results. | S02, S03 | api.py, dev.html | test_journeys.py::test_US08_exact_restart + test_sprint.py::test_search_passages_and_states | [x] Local |
+| US55 · Choose case sensitivity | US04 | AC1 · Given two passages contain "RAM" and "ram" respectively, when I search for "RAM" with case sensitivity enabled, then only the uppercase occurrence matches. | S01 | search.py, api.py, dev.html | test_search.py::test_US55_case | [x] Local |
+| US55 · Choose case sensitivity | US04 | AC2 · Given the same two forms occur in separate notes, when I disable case sensitivity and search for "ram", then both notes match. | S02 | search.py, api.py, dev.html | test_search.py::test_US55_case | [x] Local |
+| US58 · Find technical identifiers | US04 | AC1 · Given three notes contain "C", "C++" and "C#" respectively, when I run a literal search for "C++", then only the C++ note matches. | S01 | search.py, api.py | test_search.py::test_US58_literal | [x] Local |
+| US58 · Find technical identifiers | US04 | AC2 · Given two files contain "CS-101" and "CS101" respectively, when I search literally for "CS-101", then only the hyphenated code matches. | S02 | search.py, api.py | test_search.py::test_US58_literal | [x] Local |

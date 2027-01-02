@@ -10,9 +10,9 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 
-from . import db, semantic, service, storage, sync
+from . import db, search, service, storage, sync
 from .db import Batch, Job, Receipt, Source, Unit, Version
 
 
@@ -101,32 +101,10 @@ def retry(job_id: UUID):
 
 
 @router.get("/units", dependencies=[Depends(no_store)])
-def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500),
-          semantic_query: str | None = Query(None, alias="semantic", min_length=1, max_length=500),
-          kind: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
-    """List ready units or search by one nonblank exact or semantic phrase."""
-    if exact is not None and semantic_query is not None:
-        raise HTTPException(422, "Choose one search mode")
-    if any(value is not None and not value.strip() for value in (exact, semantic_query)):
-        raise HTTPException(422, "Enter a nonblank query")
-    query = service.published()
-    if source_id:
-        query = query.where(Source.id == source_id)
-    if kind:
-        query = query.where(Version.kind == kind)
-    if exact:
-        # Speech recognition supplies sentence casing independently of the spoken words.
-        transcript = Version.kind.in_(("mp4", "mov"))
-        query = query.where(or_(
-            and_(transcript, Unit.content.icontains(exact, autoescape=True)),
-            and_(~transcript, Unit.content.contains(exact, autoescape=True)),
-        ))
+def units(options: search.Options = Query()):
+    """List ready units or search with mode and q, or the legacy exact and semantic parameters."""
     with db.Session() as session:
-        if semantic_query:
-            return semantic.rank(session, query, semantic_query, offset, limit)
-        return [service.passage(row) for row in session.execute(
-            query.order_by(Version.id, Unit.ordinal).offset(offset).limit(limit)
-        )]
+        return search.find(session, options)
 
 
 @router.get("/units/{unit_id}", dependencies=[Depends(no_store)])

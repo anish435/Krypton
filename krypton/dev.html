@@ -32,7 +32,9 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <form id="search" role="search">
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
+<button type="button" id="upload-shortcut">Upload</button>
 <select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="semantic">Semantic</option></select>
+<label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
 </form>
 <output id="search-status" role="status"></output>
 <button id="retry-search" hidden>Retry</button>
@@ -216,6 +218,9 @@ async function search() {
   status.textContent = "Searching…";
   el("retry-search").hidden = true;
   const params = new URLSearchParams({[el("mode").value]: phrase, offset, limit: pageSize + 1});
+  if (el("mode").value === "exact" && el("case").value) {
+    params.set("case_sensitive", el("case").value);
+  }
   try {
     const hits = await api("/units?" + params, "GET", undefined, request.signal);
     if (request.signal.aborted) return;
@@ -251,7 +256,8 @@ function resetResults() {
   el("search-status").textContent = "";
   el("more").hidden = el("retry-search").hidden = true;
 }
-el("mode").onchange = () => {
+el("case").onchange = el("mode").onchange = () => {
+  el("case-control").hidden = el("mode").value !== "exact";
   resetResults();
   if (el("query").value.trim()) el("search").requestSubmit();
 };
@@ -290,7 +296,8 @@ function preview() {
   el("total").textContent = selected.reduce((sum, file) => sum + file.size, 0) + " bytes total";
   el("submit").disabled = !selected.length || selected.some(file => file.size > maxBytes);
 }
-el("files").onchange = () => { selected = Array.from(el("files").files); preview(); };
+el("upload-shortcut").onclick = () => el("files").click();
+el("files").onchange = () => { selected = Array.from(el("files").files); preview(); el("preview").scrollIntoView({block: "center"}); };
 async function receipt() {
   const id = el("batch").value;
   const batch = await api("/batches/" + id);
