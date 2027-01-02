@@ -143,14 +143,24 @@ def test_US45_US46_US47_text(client, upload, pdf):
     upload("blank.pdf", pdf(["", "only second"]))
     words = ["word" + str(i) for i in range(240)]
     paragraphs = [" ".join(words[:70]), " ".join(words[70:140]), " ".join(words)]
-    original = "\n\n".join(paragraphs)
+    assert db.WORDS == 100
+    original = "\r\n\r\n".join(paragraphs)
+    upload("unicode.txt", "தமிழ் café\r\nstart\r\nsliding window".encode())
     upload("long.txt", original.encode())
     while worker.run_once():
         pass
     for item, reason in [(invalid, "UTF-8"), (empty, "No content")]:
-        assert reason in client.get("/jobs/" + item["job_id"]).json()["error"]
+        state = client.get("/jobs/" + item["job_id"]).json()
+        assert state["state"] == "failed" and reason in state["error"]
+        with db.Session() as session:
+            assert not session.query(db.Unit).filter_by(version_id=state["version_id"]).count()
     results = client.get("/units").json()
     assert text in [r["content"] for r in results]
+    unicode = next(r for r in results if r["filename"] == "unicode.txt" and r["content"] == "sliding window")
+    source = "தமிழ் café\r\nstart\r\nsliding window"
+    loc = unicode["location"]
+    assert source[loc["start"]:loc["end"]] == "sliding window"
+    assert loc["start"] == source.index("sliding window")
     assert [r["location"]["page"] for r in results if r["type"] == "pdf"] == [2]
     chunks = [r for r in results if r["filename"] == "long.txt"]
     assert [len(r["content"].split()) for r in chunks] == [70, 70, 100, 100, 40]
@@ -164,12 +174,19 @@ def test_US48_locked(client, upload, pdf):
     item = upload("locked.pdf", pdf(["secret"], encryption=5, user_pw="test-password"))
     worker.run_once()
     key = "/jobs/" + item["job_id"]
-    assert "Locked" in client.get(key).json()["error"]
+    locked = client.get(key).json()
+    assert locked["state"] == "failed" and "Locked" in locked["error"]
     assert not client.get("/units").json()
     result = client.put(key + "/replacement", content=pdf(["unlocked"])).json()
     assert result["file_id"] == item["file_id"]
     worker.run_once()
-    assert [r["content"] for r in client.get("/units").json()] == ["unlocked"]
+    assert result["version_id"] != locked["version_id"]
+    assert client.get(key).status_code == 404
+    hit, = client.get("/units").json()
+    assert hit["content"] == "unlocked" and hit["version_id"] == result["version_id"]
+    with db.Session() as session:
+        assert session.query(db.Unit).filter_by(version_id=locked["version_id"]).count() == 0
+        assert session.query(db.Job).filter_by(state="ready").count() == 1
 
 
 def test_US49_US50_queue(client, upload):
