@@ -83,3 +83,72 @@ def test_US39_dismiss(approved, address, page):
         assert api.get("/sources").json() == []
         with db.Session() as session:
             assert session.query(db.Job).count() == 0
+
+
+def process_one():
+    subprocess.run([sys.executable, "-m", "krypton.worker", "--once"], check=True, timeout=30)
+
+
+def search(page, text):
+    page.fill("#query", text)
+    page.press("#query", "Enter")
+
+
+def assert_modes(api, expected):
+    for mode in ("exact", "semantic"):
+        result = api.get("/units", params={mode: "sliding window"})
+        assert result.status_code == 200
+        assert {h["file_id"] for h in result.json()} == expected
+
+
+def missing(page):
+    page.click("#saved")
+    expect(page.locator("#viewer")).to_contain_text("Source missing")
+    expect(page.locator("#viewer strong, #viewer img, #viewer p")).to_have_count(0)
+    expect(page.get_by_role("button", name="New search")).to_be_visible()
+
+
+def test_US13_restart(approved, address, page):
+    removed = approved / "delete.txt"
+    removed.write_text("sliding window")
+    (approved / "survive.txt").write_text("sliding window")
+    with server(address) as api:
+        source = api.post("/folders", json={"name": "Course A", "folder": "."}).json()["id"]
+        process_one()
+        process_one()
+        by_name = {h["filename"]: h for h in api.get("/units").json()}
+        gone, kept = by_name["delete.txt"], by_name["survive.txt"]
+        assert gone["file_id"] != kept["file_id"]
+        assert_modes(api, {kept["file_id"], gone["file_id"]})
+        login(page, address)
+        search(page, "sliding window")
+        expect(page.locator("#results li")).to_have_count(2)
+        page.locator("#results li").filter(has_text="delete.txt").get_by_text("Save").click()
+        saved = page.evaluate("JSON.parse(localStorage.getItem('krypton.saved'))")
+        assert saved == {key: gone[key] for key in ("version_id", "unit_id")}
+        removed.unlink()
+        assert api.post(f"/sources/{source}/sync").json()["state"] == "complete"
+        assert_modes(api, {kept["file_id"]})
+        missing(page)
+        page.locator("#results li").filter(has_text="delete.txt").get_by_text("Open").click()
+        expect(page.locator("#viewer")).to_contain_text("Source missing")
+        page.locator("#results li").filter(has_text="survive.txt").get_by_text("Open").click()
+        expect(page.locator("#viewer")).to_contain_text("survive.txt")
+    process_one()
+    with server(address) as api:
+        assert_modes(api, {kept["file_id"]})
+        page.reload()
+        login(page, address)
+        missing(page)
+        removed.write_text("different material")
+        assert len(api.post(f"/sources/{source}/sync").json()["jobs"]) == 1
+        process_one()
+        replacement, = api.get("/units?exact=different").json()
+        assert replacement["file_id"] != gone["file_id"]
+        missing(page)
+        assert_modes(api, {kept["file_id"]})
+        page.select_option("#mode", "semantic")
+        search(page, "sliding window")
+        expect(page.locator("#results li")).to_have_count(1)
+        page.get_by_role("button", name="Open", exact=True).click()
+        expect(page.locator("#viewer")).to_contain_text("survive.txt")
