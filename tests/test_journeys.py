@@ -9,7 +9,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect, sync_playwright
 
-from krypton import db, sync
+from krypton import db, sync, worker
 
 
 @pytest.fixture
@@ -235,3 +235,40 @@ def test_US33_US34_saved_label(address, page):
         page.click("#saved")
         expect(page.locator("#viewer")).to_contain_text("Networks II")
         expect(page.locator("#viewer")).to_contain_text("protocol")
+
+
+def test_US02_progress(address, page, pdf):
+    with server(address) as api:
+        source = api.post("/sources", json={"name": "Course A"}).json()["id"]
+        login(page, address)
+        page.set_input_files("#files", {
+            "name": "quartz.pdf", "mimeType": "application/pdf", "buffer": pdf(["quartz-428"]),
+        })
+        page.click("#submit")
+        jobs = page.locator("#jobs li")
+        expect(jobs).to_have_count(1)
+        queued, = api.get(f"/sources/{source}/jobs").json()
+        key = queued["job_id"]
+        expect(jobs).to_contain_text("queued")
+        expect(jobs).to_contain_text(key)
+        ticket = worker.claim()
+        assert str(ticket[0]) == key
+        page.click("#refresh")
+        expect(jobs).to_contain_text("processing")
+        expect(jobs).to_contain_text(key)
+        search(page, "quartz-428")
+        expect(page.locator("#search-status")).to_contain_text("No matching passages")
+        assert not api.get("/units?exact=quartz-428").json()
+        worker.process(*ticket)
+        failed = api.put(f"/sources/{source}/files?name=bad.pdf", content=b"%PDF-1.7\nbroken").json()
+        process_one()
+        page.reload()
+        login(page, address)
+        expect(jobs).to_have_count(2)
+        expect(jobs.filter(has_text=key)).to_contain_text("ready")
+        expect(jobs.filter(has_text=failed["job_id"])).to_contain_text("failed")
+        search(page, "quartz-428")
+        expect(page.locator("#results li")).to_have_count(1)
+        expect(page.locator("#results")).to_contain_text("quartz.pdf")
+        hit, = api.get("/units?exact=quartz-428").json()
+        assert hit["content"] == "quartz-428" and hit["version_id"] == queued["version_id"]

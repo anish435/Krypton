@@ -35,7 +35,10 @@ def test_US01_US02_US03_upload_and_index(client, source, upload, pdf):
         status = client.get("/jobs/" + item["job_id"]).json()
         assert status["state"] == "ready"
         assert status["job_id"] == item["job_id"]
-        assert by_type[item["name"].split(".")[1]]["version_id"] == status["version_id"]
+        hit = by_type[item["name"].split(".")[1]]
+        assert hit["version_id"] == status["version_id"]
+        assert hit["file_id"] == status["file_id"] == item["file_id"]
+        assert hit["source_id"] == source and hit["source"] == "Course A"
     assert by_type["pdf"]["source_id"] == source
     print("Real TXT/PDF ingestion", [(h["filename"], h["location"]) for h in hits])
 

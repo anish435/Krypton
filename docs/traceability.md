@@ -2,14 +2,16 @@
 
 [E1 scenario evidence and acceptance limits](e1.md) records the local runs and outstanding prerequisite checks. Local status describes only the named examples.
 
+[E2 scenario evidence](e2.md) records the original scenarios, prerequisites and verification status.
+
 Each scenario tag is prefixed by its story ID. Local contract checks do not certify external workstreams.
 
 | Story | Prerequisites | Criterion | Scenarios | Implementation | Tests | Status |
 |---|---|---|---|---|---|---|
 | US01 · Upload course material | None | AC1 · Submitting one valid TXT and one valid PDF returns a job ID for each file and shows both names in the source list. | S01 | api.py, service.py | test_e1.py::test_US01_mixed | [x] Local |
 | US01 · Upload course material | None | AC2 · A disallowed file returns a format error and creates no job. The other files remain accepted. | S02 | api.py, service.py | test_e1.py::test_US01_mixed | [x] Local |
-| US02 · Check indexing progress | US01 | AC1 · A slow test job returns control before it finishes. Refreshing shows its stored state, from queued through processing to ready or failed. | S01, S02, S03 | api, service, worker | test_core.py::test_US01_US02_US03_upload_and_index | [x] Local |
-| US02 · Check indexing progress | US01 | AC2 · A query for a unique term in a processing file returns no hit until the job is ready. | S04, S05 | api, service, worker | test_core.py::test_US01_US02_US03_upload_and_index | [x] Local |
+| US02 · Check indexing progress | US01 | AC1 · A slow test job returns control before it finishes. Refreshing shows its stored state, from queued through processing to ready or failed. | S01, S02, S03 | api, service, worker | test_journeys.py::test_US02_progress | [x] Local |
+| US02 · Check indexing progress | US01 | AC2 · A query for a unique term in a processing file returns no hit until the job is ready. | S04, S05 | api, service, worker | test_journeys.py::test_US02_progress | [x] Local |
 | US03 · Preserve page and section references | US01, US02 | AC1 · A test PDF with the phrase only on physical page 7 produces a searchable passage with page 7, source ID and version. | S01 | api, service, extract | test_core.py::test_US01_US02_US03_upload_and_index | [x] Local |
 | US03 · Preserve page and section references | US01, US02 | AC2 · A two-section TXT fixture preserves the section and text offset. A passage never inherits the next page’s location. | S02, S03 | api, service, extract | test_core.py::test_US01_US02_US03_upload_and_index | [x] Local |
 | US07 · Recover a failed file | US02, US03 | AC1 · A deliberately failed job shows a reason and no searchable passages. Other ready files remain searchable. | S01 | api, service, worker | test_core.py::test_US07_retry | [x] Local |

@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from uuid import uuid4
 
 import pytest
@@ -25,6 +27,17 @@ def database():
     os.environ["PGOPTIONS"] = options
     try:
         command.upgrade(Config("alembic.ini"), "head")
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as root:
+            subprocess.run([sys.executable, "-c", """
+from krypton import db, worker, api
+from sqlalchemy import text
+from pathlib import Path
+import sys
+with db.engine.connect() as conn:
+    assert conn.scalar(text("SELECT current_schema()")) == sys.argv[1]
+    assert db.STORAGE == Path(sys.argv[2]).resolve()
+""", schema, root], env=dict(os.environ, KRYPTON_STORAGE=root), check=True, timeout=20)
         yield schema
     finally:
         db.engine.dispose()
@@ -44,6 +57,8 @@ def isolated(database, monkeypatch, tmp_path):
     monkeypatch.setattr(db, "STORAGE", tmp_path / "storage")
     monkeypatch.setenv("KRYPTON_STORAGE", str(db.STORAGE))
     monkeypatch.setenv("KRYPTON_TOKEN", uuid4().hex)
+    if not database.startswith("test_") or os.environ["PGOPTIONS"] != "-csearch_path=" + database:
+        raise RuntimeError("Unsafe subprocess search path")
     with db.engine.begin() as connection:
         if connection.scalar(text("SHOW search_path")) != database or (
             connection.scalar(text("SELECT current_schema()")) != database
