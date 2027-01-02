@@ -4,7 +4,7 @@ from uuid import UUID
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
@@ -12,7 +12,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 
-from . import db, service, storage, sync
+from . import db, semantic, service, storage, sync
 from .db import Batch, Job, Receipt, Source, Unit, Version
 
 
@@ -26,6 +26,10 @@ def authorize(credentials: HTTPAuthorizationCredentials | None = Depends(HTTPBea
 
 app = FastAPI(title="Krypton ingestion")
 router = APIRouter(dependencies=[Depends(authorize)])
+
+
+def no_store(response: Response):
+    response.headers["Cache-Control"] = "private, no-store"
 
 
 @app.get("/", include_in_schema=False)
@@ -96,22 +100,31 @@ def retry(job_id: UUID):
     return service.control(job_id, "retry")
 
 
-@router.get("/units")
+@router.get("/units", dependencies=[Depends(no_store)])
 def units(source_id: UUID | None = None, exact: str | None = Query(None, min_length=1, max_length=500),
-          offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
-    """Development adapter for published units. No ranking or semantic retrieval."""
+          semantic_query: str | None = Query(None, alias="semantic", min_length=1, max_length=500),
+          kind: str | None = None, offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    """List ready units or search by one nonblank exact or semantic phrase."""
+    if exact is not None and semantic_query is not None:
+        raise HTTPException(422, "Choose one search mode")
+    if any(value is not None and not value.strip() for value in (exact, semantic_query)):
+        raise HTTPException(422, "Enter a nonblank query")
     query = service.published()
     if source_id:
         query = query.where(Source.id == source_id)
+    if kind:
+        query = query.where(Version.kind == kind)
     if exact:
         query = query.where(Unit.content.contains(exact, autoescape=True))
     with db.Session() as session:
+        if semantic_query:
+            return semantic.rank(session, query, semantic_query, offset, limit)
         return [service.passage(row) for row in session.execute(
             query.order_by(Version.id, Unit.ordinal).offset(offset).limit(limit)
         )]
 
 
-@router.get("/units/{unit_id}")
+@router.get("/units/{unit_id}", dependencies=[Depends(no_store)])
 def resolve(unit_id: UUID, version_id: UUID):
     with db.Session() as session:
         row = session.execute(service.published().where(
@@ -289,7 +302,8 @@ def thumbnail(unit_id: UUID, version_id: UUID):
         )).first()
         if not row:
             raise HTTPException(404, "Thumbnail unavailable")
-        return FileResponse(storage.path(row[-1].artifact), media_type="image/png")
+        return FileResponse(storage.path(row[-1].artifact), media_type="image/png",
+                            headers={"Cache-Control": "private, no-store"})
 
 
 app.include_router(router)
