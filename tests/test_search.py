@@ -83,3 +83,26 @@ def test_US60_glossary(client, upload, source):
     }
     assert client.put(path, json={"expansion": "  "}).status_code == 422
     assert client.put(path, json={"expansion": "other"}, headers={"Authorization": "Bearer wrong"}).status_code == 401
+
+
+def test_US15_fuzzy(client, upload):
+    passages = ["synchronization", "small mammals", "optical cable", "packet loss", "chromosome",
+                "symphony", "sunflowers", "humid air", "acoustic waves", "written notes", "flags",
+                "window size", "dynamic memory", "acknowledgement", "traffic lights", "data flow",
+                "pencils", "spectrum", "circuits", "wind power"]
+    index(upload, {"terms.txt": "\n".join(passages)})
+    for query in ("syncronization", "synchro"):
+        matches = hits(client, mode="fuzzy", q=query, limit=5)
+        assert matches[0]["content"] == "synchronization"
+    index(upload, {"variant.txt": "syncronization"})
+    found = hits(client, mode="fuzzy", q="synchronization")
+    assert [r["content"] for r in found[:2]] == ["synchronization", "syncronization"]
+    assert found[0]["score"] > found[1]["score"]
+    assert not hits(client, mode="fuzzy", q="watermelon")
+
+
+def test_US15_unrelated(client, upload):
+    index(upload, {"one.txt": "synchronization"})
+    assert not hits(client, mode="fuzzy", q="watermelon")
+    assert not hits(client, mode="fuzzy", q="sy")
+    assert client.get("/units?mode=fuzzy&q=...").status_code == 422

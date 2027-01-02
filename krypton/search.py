@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import distinct_on
 from . import db, semantic, service
 from .db import File, GlossaryEntry, Source, Unit, Version
 
-Mode = Literal["exact", "semantic", "filename", "keywords", "proximity"]
+Mode = Literal["exact", "semantic", "filename", "keywords", "proximity", "fuzzy"]
 VIDEO = ("mp4", "mov")
 
 
@@ -94,6 +94,52 @@ def match_rows(session, query, options, mode, phrase):
     return results[options.offset:]
 
 
+def spelling(query, word):
+    if word == query:
+        return 1.0
+    if len(query) >= 3 and word.startswith(query):
+        return 0.8 + 0.1 * len(query) / len(word)
+    if len(query) < 4 or abs(len(query) - len(word)) > 2:
+        return 0.0
+    # Bound the dynamic program to a two-edit band.
+    previous = {i: i for i in range(min(2, len(word)) + 1)}
+    for i, letter in enumerate(query, 1):
+        row = {0: i} if i <= 2 else {}
+        for j in range(max(1, i - 2), min(len(word), i + 2) + 1):
+            row[j] = min(previous.get(j, 3) + 1, row.get(j - 1, 3) + 1,
+                         previous.get(j - 1, 3) + (letter != word[j - 1]))
+        if min(row.values()) > 2:
+            return 0.0
+        previous = row
+    distance = previous.get(len(word), 3)
+    if distance > 2 or distance / max(len(query), len(word)) > 0.25:
+        return 0.0
+    return 0.8 - distance / max(len(query), len(word))
+
+
+def fuzzy_scores(candidates, phrase):
+    terms = words(phrase)
+    if not terms:
+        raise HTTPException(422, "Enter at least one word")
+    scores = {}
+    for row in candidates:
+        tokens = set(words(row.content))
+        best = [max((spelling(term, token) for token in tokens), default=0) for term in terms]
+        if all(best):
+            scores[row.id] = sum(best) / len(best)
+    return scores
+
+
+
+def ranked(session, query, scores, options, mode):
+    order = sorted(scores, key=lambda key: (-scores[key], key))
+    ids = order[options.offset:options.offset + options.limit]
+    current = {row[-1].id: service.passage(row) for row in session.execute(
+        query.where(Unit.id.in_(ids))
+    )}
+    return [{**current[key], "score": scores[key], "match": mode} for key in ids if key in current]
+
+
 def find(session, options):
     mode, phrase = options.phrase()
     query = service.published()
@@ -110,6 +156,10 @@ def find(session, options):
         first = query.with_only_columns(Version.id, Unit.ordinal, maintain_column_froms=True)
         first = first.ext(distinct_on(Version.id)).order_by(Version.id, Unit.ordinal).subquery()
         query = query.join(first, and_(first.c.id == Version.id, first.c.ordinal == Unit.ordinal))
+    if mode == "fuzzy":
+        rows = session.execute(query.with_only_columns(Unit.id, Unit.content, maintain_column_froms=True)
+                               .execution_options(yield_per=128))
+        return ranked(session, query, fuzzy_scores(rows, phrase), options, mode)
     if mode == "semantic":
         return semantic.rank(session, query, phrase, options.offset, options.limit)
     expansions = {}

@@ -33,7 +33,7 @@ output {display: block; color: #9c3217; overflow-wrap: anywhere}
 <input id="query" type="search" aria-label="Search indexed content" placeholder="Enter an exact phrase" maxlength="500" required>
 <button class="primary">Search</button>
 <button type="button" id="upload-shortcut">Upload</button>
-<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="semantic">Semantic</option></select>
+<select id="mode" aria-label="Mode"><option value="exact">Exact</option><option value="keywords">All keywords</option><option value="filename">Filename</option><option value="proximity">Nearby terms</option><option value="fuzzy">Typos and prefixes</option><option value="semantic">Semantic</option></select>
 <label id="case-control">Case <select id="case"><option value="">Default</option><option value="true">Sensitive</option><option value="false">Ignore case</option></select></label>
 <label hidden id="gap-control">Maximum intervening words <input id="gap" type="number" min="0" max="100" value="3"></label>
 <details><summary>Search options</summary>
